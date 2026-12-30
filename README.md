@@ -161,17 +161,22 @@ cd ..
 
 ### A. 単一ポート本番モード（Android スマホ接続におすすめ）
 
-`frontend/dist` がビルド済みであれば、FastAPI 単独で API・SSE・UI のすべてを 1 ポート（既定 `8000`）で配信します。
+`frontend/dist` がビルド済みであれば、FastAPI 単独で API・SSE・UI のすべてを 1 ポート（既定 `8000`）で配信します。`.env` の相対パス（`./backend/data/...`）が揃うよう、リポジトリルートから起動してください。
 
 ```bash
-cd backend
-source .venv/bin/activate
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+cd ~/LocalPilot
+backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
 ```
 
+> **ポートの使い分け（重要）**
+> ```text
+> スマホ / PCブラウザ  ──▶  LocalPilot（--port 8000）  ──▶  Strata 等の LLM サーバー（.env の LLM_BASE_URL のポート）
+> ```
+> `--port 8000` は **LocalPilot 自身の待ち受けポート** です。Strata 側で別のポート（例: `65276` や `8080`）を使用している場合でも、ここには LLM 側のポートではなく LocalPilot 用のポート（`8000` など衝突しない番号）を指定してください。同じ番号を指定すると起動時にポートが衝突します。
+
 - PC ブラウザ: `http://127.0.0.1:8000`
-- Android スマホ（同一 LAN 内）: `http://<PCのローカルIP>:8000`
-- 外出先から接続する場合: **Tailscale** 等のプライベート VPN 経由で `http://<PCのTailscale IP>:8000` にアクセスしてください（ルーターのポート開放は推奨しません）。
+- Android スマホ（同一 LAN 内・HTTP）: `http://<PCのローカルIP>:8000`
+- 外出先から接続する場合 / Android で PWA・Web Push・音声入力を使う場合: **Tailscale** の閉域ネットワーク（Tailnet）内で HTTPS 化する **`tailscale serve --bg 8000`** を使用してください（Tailscale 管理画面の DNS 設定で **MagicDNS** と **HTTPS Certificates** を有効にするだけで利用できます）。**Tailscale Funnel はインターネット全体へ公開されてしまうため絶対に有効にしないでください。**
 
 ### B. 開発モード（ホットリロード）
 
@@ -237,5 +242,5 @@ npm run build
 
 ## セキュリティ上の注意
 
-- Phase 1 には認証機能が含まれていません。**インターネットへ直接公開せず**、必ず自宅 LAN または Tailscale 等の閉域ネットワーク内でのみ利用してください。
+- LocalPilot にはユーザー認証機能が含まれていません。**インターネットへ直接公開せず**、必ず自宅 LAN または Tailscale 等の閉域ネットワーク内でのみ利用してください（**Tailscale Funnel は無効のまま**にし、HTTPS 化が必要な場合は自分の Tailnet 内に限定される `tailscale serve` のみを使用してください）。
 - `edit_file` / `run_command` の承認カードは実行前に内容を必ず確認し、警告バナーが表示されたコマンドは慎重に判断してください。
