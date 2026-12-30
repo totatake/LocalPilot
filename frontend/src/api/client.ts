@@ -2,10 +2,14 @@ import type {
   ApprovalRecord,
   CheckpointRecord,
   CommandLogRecord,
+  CompressContextResponse,
+  ContextStatsResponse,
   DiffResponse,
   HealthResponse,
+  ModelsListResponse,
   PreviewUrlItem,
   ProjectRecord,
+  PushConfigResponse,
   RollbackResponse,
   SessionDetail,
   SessionSummary,
@@ -40,6 +44,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth: () => requestJson<HealthResponse>("/api/health"),
 
+  listModels: () => requestJson<ModelsListResponse>("/api/models"),
+
   listProjects: () => requestJson<ProjectRecord[]>("/api/projects"),
 
   createProject: (path: string, name?: string, description?: string) =>
@@ -73,6 +79,33 @@ export const api = {
 
   getSession: (sessionId: string) =>
     requestJson<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`),
+
+  updateSessionModels: (
+    sessionId: string,
+    modelName: string,
+    planModelName: string
+  ) =>
+    requestJson<SessionDetail>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/models`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          model_name: modelName,
+          plan_model_name: planModelName,
+        }),
+      }
+    ),
+
+  getContextStats: (sessionId: string) =>
+    requestJson<ContextStatsResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/context`
+    ),
+
+  compressContext: (sessionId: string) =>
+    requestJson<CompressContextResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/compress`,
+      { method: "POST" }
+    ),
 
   deleteSession: (sessionId: string) =>
     requestJson<void>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
@@ -151,4 +184,49 @@ export const api = {
     requestJson<PreviewUrlItem[]>(
       `/api/sessions/${encodeURIComponent(sessionId)}/previews`
     ),
+
+  getPushConfig: () => requestJson<PushConfigResponse>("/api/push/config"),
+
+  subscribePush: (subscription: PushSubscriptionJSON) =>
+    requestJson<unknown>("/api/push/subscribe", {
+      method: "POST",
+      body: JSON.stringify({
+        endpoint: subscription.endpoint,
+        keys: subscription.keys,
+        user_agent: navigator.userAgent,
+      }),
+    }),
+
+  unsubscribePush: (endpoint: string) =>
+    requestJson<{ deleted: boolean }>("/api/push/unsubscribe", {
+      method: "POST",
+      body: JSON.stringify({ endpoint }),
+    }),
+
+  sendTestPush: () =>
+    requestJson<{ sent: number; failed: number; removed: number }>(
+      "/api/push/test",
+      { method: "POST" }
+    ),
+
+  transcribeAudio: async (blob: Blob, language: string): Promise<{ text: string }> => {
+    const form = new FormData();
+    form.append("file", blob, "voice.webm");
+    form.append("language", language);
+    const resp = await fetch("/api/audio/transcribe", {
+      method: "POST",
+      body: form,
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const data = await resp.json();
+        if (data && typeof data.detail === "string") detail = data.detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    return (await resp.json()) as { text: string };
+  },
 };

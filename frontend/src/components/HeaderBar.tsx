@@ -1,4 +1,4 @@
-import { Download, Layers, Plus, Square } from "lucide-react";
+import { Download, Layers, Plus, SlidersHorizontal, Square } from "lucide-react";
 import type { SSEConnectionStatus, SessionState, SessionSummary } from "../types";
 
 interface HeaderBarProps {
@@ -11,6 +11,7 @@ interface HeaderBarProps {
   canInstallPwa: boolean;
   onInstallPwa: () => void;
   onOpenDrawer: () => void;
+  onOpenSettings: () => void;
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
   onCancel: () => void;
@@ -36,6 +37,7 @@ export function HeaderBar({
   canInstallPwa,
   onInstallPwa,
   onOpenDrawer,
+  onOpenSettings,
   onSelectSession,
   onCreateSession,
   onCancel,
@@ -78,6 +80,15 @@ export function HeaderBar({
               <Download size={14} />
             </button>
           )}
+          <button
+            type="button"
+            className="icon-btn compact"
+            onClick={onOpenSettings}
+            title="設定（モデル・圧縮・通知）"
+            aria-label="Open settings"
+          >
+            <SlidersHorizontal size={14} />
+          </button>
           <span className={`state-badge state-${state.toLowerCase()}`}>
             {STATE_LABELS[state]}
           </span>

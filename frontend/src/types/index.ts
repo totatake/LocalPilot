@@ -196,6 +196,49 @@ export interface HealthResponse {
   llm_base_url: string;
   tailscale_host: string;
   preview_scheme: string;
+  stt_available: boolean;
+  push_enabled: boolean;
+}
+
+export interface ModelInfo {
+  id: string;
+  owned_by: string;
+  source: string;
+}
+
+export interface ModelsListResponse {
+  models: ModelInfo[];
+  default_model: string;
+  default_plan_model: string | null;
+  strata_reachable: boolean;
+  error: string | null;
+}
+
+export interface ContextStatsResponse {
+  session_id: string;
+  total_messages: number;
+  uncompressed_messages: number;
+  compressed_messages: number;
+  estimated_chars: number;
+  threshold_chars: number;
+  has_summary: boolean;
+  context_summary: string;
+  compress_enabled: boolean;
+}
+
+export interface CompressContextResponse {
+  compressed: boolean;
+  compressed_count: number;
+  kept_count: number;
+  before_chars: number;
+  after_chars: number;
+  summary: string;
+}
+
+export interface PushConfigResponse {
+  enabled: boolean;
+  vapid_public_key: string;
+  subscription_count: number;
 }
 
 export interface SSEEventEnvelope {

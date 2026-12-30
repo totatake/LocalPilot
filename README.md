@@ -1,6 +1,6 @@
 # LocalPilot
 
-自宅PC上のローカルLLM（Strata 等の OpenAI 互換 API 経由で Qwen 等を実行）をバックエンドとし、Android スマートフォンから操作できるセルフホスト型コーディングエージェント（**Phase 1 MVP + Phase 2 実装済み**）です。
+自宅PC上のローカルLLM（Strata 等の OpenAI 互換 API 経由で Qwen 等を実行）をバックエンドとし、Android スマートフォンから操作できるセルフホスト型コーディングエージェント（**Phase 1 MVP + Phase 2 + Phase 3 実装済み**）です。
 
 ## 主な特徴
 
@@ -17,7 +17,13 @@
 - **複数プロジェクト & 並列セッション管理**: ヘッダー左のレイヤーボタン（またはプロジェクトピル）から `WorkspaceDrawer` を開き、プロジェクトディレクトリの追加・切替・削除と、複数セッションの並列稼働状況（`/api/events` グローバル SSE）を確認・切替・停止できます。
 - **Tailscale / LAN ライブプレビュー連携**: `run_command` で `background: true` を指定して開発サーバー（Vite / FastAPI / Next.js 等）を起動すると、出力からポートを自動検知して `[Chat]` および `[Terminal]` に「プレビューを開く」「URL コピー」「停止」ボタンを表示します。
 
-> **今後のロードマップ（Phase 3）**: モデル動的切り替え UI、コンテキスト自動圧縮、音声入力、Web Push 通知は Phase 3 予定です。詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
+### Phase 3（モデル動的切替・コンテキスト自動圧縮・音声入力・Web Push）
+- **モデル動的切り替え**: Strata の `/models` 一覧を取得し、ヘッダー右の設定ボタン（`SettingsModal`）からセッション単位で Execute 用（`model_name`）と Plan 用（`plan_model_name`）モデルを切り替えできます。
+- **コンテキスト自動圧縮**: メッセージ数・文字数閾値を超過すると、古い履歴とツール結果を自動要約（失敗時は抽出型フォールバック）して `sessions.context_summary` に保存。設定モーダルからの確認・手動圧縮（「今すぐ圧縮」）にも対応。
+- **音声入力**: チャット入力欄のマイクボタンから Web Speech API（`ja-JP` / `en-US`）で音声入力できます。`STT_BASE_URL` 設定時はローカル Whisper 互換 API プロキシ（`/api/audio/transcribe`）へのフォールバックにも対応。
+- **Web Push 通知**: VAPID 鍵を自動生成・永続化し、バックグラウンド実行中の「計画承認待ち」「ツール承認待ち」「タスク完了」「エラー発生」をスマホへ通知。通知タップで該当セッション・タブを開きます（`tailscale serve` 等の HTTPS 環境必須）。
+
+> ロードマップ詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
 
 ---
 
@@ -40,24 +46,27 @@ local-pilot/
 │   │   ├── models.py            # Enum / Pydantic DTO
 │   │   ├── security.py          # パストラバーサル防止・コマンド警告解析
 │   │   ├── preview_detector.py  # ポート検知・Tailscale URL生成・BGプロセス管理
+│   │   ├── push_service.py      # VAPID鍵管理・Web Push配信・EventBusフック
 │   │   ├── event_bus.py         # 連番イベント永続化・統一SSE / 概要SSE・フック
-│   │   ├── llm_client.py        # OpenAI互換ストリーミングクライアント（model切替対応）
+│   │   ├── llm_client.py        # OpenAI互換ストリーミングクライアント（/models取得・model切替対応）
 │   │   ├── git_checkpoint.py    # Shadow Ref チェックポイント・diff・プレビュー・ロールバック
 │   │   ├── tools/               # 6つの基本ツール（backgroundコマンド対応）
-│   │   ├── agent/               # プロンプト・ステートマシン・SessionManager
-│   │   └── routers/             # projects / sessions / workspace API
+│   │   ├── agent/               # プロンプト・ステートマシン・SessionManager・ContextCompressor
+│   │   └── routers/             # projects / push / sessions / workspace API
 │   └── tests/                   # pytest 自動テスト
 └── frontend/
     ├── package.json
     ├── vite.config.ts
     ├── public/
     │   ├── manifest.webmanifest # PWAマニフェスト
-    │   ├── sw.js                # Service Worker（API/SSEバイパス）
+    │   ├── sw.js                # Service Worker（API/SSEバイパス・Web Push通知）
     │   └── icons/               # PNG / SVG / maskable アイコン
     └── src/
         ├── api/                 # REST & 統一SSE / Overview SSEクライアント
+        ├── hooks/
+        │   └── useVoiceInput.ts # Web Speech API / Whisper プロキシ音声入力フック
         ├── utils/highlight.ts   # highlight.js 言語登録
-        ├── components/          # HeaderBar / TabBar / Chat / Plan / Diff / DiffViewer / Terminal / PreviewCard / WorkspaceDrawer / ApprovalCard
+        ├── components/          # HeaderBar / TabBar / Chat / Plan / Diff / DiffViewer / Terminal / PreviewCard / WorkspaceDrawer / SettingsModal / ApprovalCard
         └── styles/app.css       # モバイル縦画面ダークUI・セーフエリア・hljs配色
 ```
 
@@ -96,11 +105,27 @@ TARGET_PROJECT_DIR=/path/to/your/target-git-repo
 # PREVIEW_SCHEME=http
 # ALLOWED_PROJECT_ROOTS=/home/user/projects
 # BACKGROUND_STARTUP_WAIT_SEC=8
+
+# Phase 3 オプション
+# LLM_PLAN_MODEL=
+# LLM_AVAILABLE_MODELS=qwen2.5-coder-32b-instruct,qwen2.5-coder-7b-instruct
+# CONTEXT_COMPRESS_ENABLED=true
+# CONTEXT_COMPRESS_CHAR_THRESHOLD=24000
+# CONTEXT_COMPRESS_MIN_MESSAGES=12
+# CONTEXT_COMPRESS_KEEP_RECENT=6
+# STT_BASE_URL=
+# STT_API_KEY=local-dummy-key
+# STT_MODEL=whisper-1
+# PUSH_ENABLED=true
+# VAPID_PUBLIC_KEY=
+# VAPID_PRIVATE_KEY=
+# VAPID_SUBJECT=mailto:localpilot@localhost
 ```
 
 > - `TARGET_PROJECT_DIR` は初期プロジェクト（`default`）として自動登録されます。Git 初期化済みディレクトリを指定してください。
 > - `TAILSCALE_HOST` を空のままにすると、スマホからアクセスしているホスト名（LAN IP や Tailscale IP）を自動利用してプレビュー URL を生成します。
 > - `ALLOWED_PROJECT_ROOTS` を指定すると、UI から追加登録できるプロジェクトディレクトリをその配下に制限できます。
+> - `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` を空のままにすると、`DATA_DIR`（既定 `./backend/data`）へ EC P-256 鍵ペアを自動生成して再利用します。
 
 ### 2. バックエンドのセットアップ
 
@@ -181,6 +206,11 @@ npm run dev
 8. Android Chrome のメニューから「ホーム画面に追加」（またはヘッダーのインストールアイコン）で PWA として起動できます。
    - **補足**: ブラウザの仕様上、Service Worker の登録・インストールプロンプトは `http://localhost` または HTTPS 環境で有効です。Tailscale 経由で利用する場合は `tailscale serve` 等で HTTPS 化すると完全な PWA として動作します。
 9. 実行中や承認待ちの状態でスマホのブラウザをリロードしても、状態・メッセージ・承認カードが復元されることを確認できます。
+10. ヘッダー右の設定ボタン（`SettingsModal`）から、以下を確認できます。
+    - **モデル動的切り替え**: Strata の `/models` から取得したモデル一覧を選び、Execute 用 / Plan 用モデルを切り替えます。
+    - **コンテキスト圧縮**: 推定文字数・要約プレビューを確認し、必要に応じて **「今すぐ圧縮」** を実行できます。
+    - **Web Push 通知**: **「通知を有効にする」** → **「テスト通知を送信」** で受信を確認します（Android 実機での利用には `tailscale serve` 等による **HTTPS 化が必須** です）。
+11. チャット入力欄のマイクボタンで音声入力（`ja-JP` / `en-US`）を試せます。`STT_BASE_URL` を設定した場合は Whisper 互換 API 経由での文字起こしにも自動フォールバックします。
 
 ---
 

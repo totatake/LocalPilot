@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from app.agent.context_compressor import ContextCompressor
 from app.agent.prompts import PLAN_SYSTEM_PROMPT, build_execute_system_prompt
 from app.agent.state_machine import assert_transition
 from app.config import Settings
@@ -76,6 +77,7 @@ class SessionManager:
         self.settings = settings
         self.llm_client = llm_client
         self.preview_manager = preview_manager or PreviewProcessManager()
+        self.compressor = ContextCompressor(db, event_bus, settings, llm_client)
         self._sessions: dict[str, SessionRuntime] = {}
         self._project_git_locks: dict[str, asyncio.Lock] = {}
 
@@ -807,6 +809,12 @@ class SessionManager:
                 if session is None:
                     return
                 model_name = self._session_model(session, mode)
+                try:
+                    await self.compressor.compress(
+                        session_id, model_name=model_name, force=False
+                    )
+                except Exception:
+                    logger.exception("Auto context compression failed for session %s", session_id)
                 openai_messages = await self._build_openai_messages(session_id, mode)
                 stream_id = str(uuid.uuid4())
                 content_batcher = DeltaBatcher(

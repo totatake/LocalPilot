@@ -13,11 +13,14 @@ from app.models import (
     ApprovalDecisionRequest,
     ApprovalRecord,
     ApprovalStatus,
+    CompressContextResponse,
+    ContextStatsResponse,
     CreateSessionRequest,
     PlanResponse,
     SendMessageRequest,
     SessionDetail,
     SessionSummary,
+    UpdateSessionModelsRequest,
 )
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
@@ -48,7 +51,11 @@ async def create_session(request: Request, body: CreateSessionRequest | None = N
             project = await db.ensure_default_project(settings.target_project_path)
 
     model_name = (body.model_name if body and body.model_name else settings.llm_model)
-    plan_model_name = body.plan_model_name if body else None
+    plan_model_name = (
+        body.plan_model_name
+        if body and body.plan_model_name
+        else (settings.llm_plan_model.strip() or None)
+    )
     return await db.create_session(
         title=title,
         project_id=project.id,
@@ -88,6 +95,58 @@ async def get_session(request: Request, session_id: str) -> SessionDetail:
     if detail is None:
         raise HTTPException(status_code=404, detail="Session not found.")
     return detail
+
+
+@router.patch("/{session_id}/models", response_model=SessionDetail)
+async def update_session_models(
+    request: Request, session_id: str, body: UpdateSessionModelsRequest
+) -> SessionDetail:
+    db, event_bus, _ = _get_deps(request)
+    existing = await db.get_session(session_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    clear_plan = body.plan_model_name is not None and not body.plan_model_name.strip()
+    updated = await db.update_session_models(
+        session_id,
+        model_name=body.model_name if body.model_name and body.model_name.strip() else None,
+        plan_model_name=body.plan_model_name if not clear_plan else None,
+        clear_plan_model=clear_plan,
+    )
+    assert updated is not None
+    await event_bus.publish(
+        session_id,
+        "session_updated",
+        {
+            "model_name": updated.model_name,
+            "plan_model_name": updated.plan_model_name,
+        },
+    )
+    return updated
+
+
+@router.get("/{session_id}/context", response_model=ContextStatsResponse)
+async def get_session_context(request: Request, session_id: str) -> ContextStatsResponse:
+    _, _, session_manager = _get_deps(request)
+    try:
+        return await session_manager.compressor.get_stats(session_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/{session_id}/compress", response_model=CompressContextResponse)
+async def compress_session_context(
+    request: Request, session_id: str
+) -> CompressContextResponse:
+    db, _, session_manager = _get_deps(request)
+    if await db.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session_manager.is_running(session_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot compress context while session is actively running.",
+        )
+    return await session_manager.compressor.compress(session_id, force=True)
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -1,4 +1,4 @@
-const CACHE_NAME = "localpilot-v2";
+const CACHE_NAME = "localpilot-v3";
 const APP_SHELL = [
   "/",
   "/index.html",
@@ -80,4 +80,68 @@ self.addEventListener("fetch", (event) => {
       })
     );
   }
+});
+
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "LocalPilot",
+    body: "新しい通知があります。",
+    tag: "localpilot",
+    data: {},
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = {
+        title: parsed.title || payload.title,
+        body: parsed.body || payload.body,
+        tag: parsed.tag || payload.tag,
+        data: parsed.data || {},
+      };
+    } catch {
+      payload.body = event.data.text() || payload.body;
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: "/icons/icon-192.png",
+      badge: "/icons/icon-192.png",
+      tag: payload.tag,
+      renotify: true,
+      data: payload.data,
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  const sessionId = data.session_id || "";
+  const tab = data.tab || "chat";
+
+  const params = new URLSearchParams();
+  if (sessionId) params.set("session", sessionId);
+  if (tab) params.set("tab", tab);
+  const targetUrl = params.toString() ? `/?${params.toString()}` : "/";
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then((windowClients) => {
+        for (const client of windowClients) {
+          if ("focus" in client) {
+            client.postMessage({
+              type: "NAVIGATE_SESSION",
+              sessionId,
+              tab,
+            });
+            return client.focus();
+          }
+        }
+        return self.clients.openWindow(targetUrl);
+      })
+  );
 });

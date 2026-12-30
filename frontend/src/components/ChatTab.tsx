@@ -1,12 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   ChevronRight,
+  Mic,
+  MicOff,
+  Minimize2,
   Send,
   Wrench,
 } from "lucide-react";
+import { useVoiceInput } from "../hooks/useVoiceInput";
 import type {
   ApprovalRecord,
   MessageRecord,
@@ -27,8 +31,11 @@ interface ChatTabProps {
   streaming: StreamingBuffer | null;
   state: SessionState;
   errorMessage: string | null;
+  contextSummary: string;
   pendingApproval: ApprovalRecord | null;
   activePreviews: PreviewUrlItem[];
+  voiceLang: string;
+  sttAvailable: boolean;
   busy: boolean;
   onSendMessage: (content: string) => Promise<void>;
   onDecideApproval: (
@@ -38,6 +45,7 @@ interface ChatTabProps {
   ) => Promise<void>;
   onStopPreview: (commandLogId: string) => Promise<void>;
   onCopyUrl: (url: string) => void;
+  onToast: (msg: string) => void;
   onOpenPlanTab: () => void;
 }
 
@@ -46,17 +54,32 @@ export function ChatTab({
   streaming,
   state,
   errorMessage,
+  contextSummary,
   pendingApproval,
   activePreviews,
+  voiceLang,
+  sttAvailable,
   busy,
   onSendMessage,
   onDecideApproval,
   onStopPreview,
   onCopyUrl,
+  onToast,
   onOpenPlanTab,
 }: ChatTabProps) {
   const [input, setInput] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
+
+  const handleTranscript = useCallback((text: string) => {
+    setInput((prev) => (prev ? `${prev} ${text}` : text));
+  }, []);
+
+  const voice = useVoiceInput({
+    lang: voiceLang,
+    sttAvailable,
+    onTranscript: handleTranscript,
+    onError: onToast,
+  });
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -72,6 +95,7 @@ export function ChatTab({
     e.preventDefault();
     const trimmed = input.trim();
     if (!trimmed || !canSend || busy) return;
+    if (voice.listening) voice.stop();
     setInput("");
     await onSendMessage(trimmed);
   };
@@ -79,12 +103,22 @@ export function ChatTab({
   return (
     <div className="chat-layout">
       <div className="chat-scroll">
+        {contextSummary.trim() && (
+          <details className="summary-banner">
+            <summary>
+              <Minimize2 size={13} />
+              <span>圧縮された過去の会話サマリーあり</span>
+            </summary>
+            <pre className="thinking-text">{contextSummary}</pre>
+          </details>
+        )}
+
         {messages.length === 0 && !streaming && (
           <div className="empty-state">
             <p className="empty-title">LocalPilot 準備完了</p>
             <p className="empty-desc">
-              修正したい内容や機能追加の指示を送信すると、まず読み取り専用の
-              Plan モードで調査し、計画書を作成します。
+              修正したい内容や機能追加の指示を送信（またはマイクで音声入力）すると、
+              まず読み取り専用の Plan モードで調査し、計画書を作成します。
             </p>
           </div>
         )}
@@ -100,10 +134,11 @@ export function ChatTab({
 
           if (msg.role === "tool") {
             return (
-              <details key={msg.id} className="tool-pill">
+              <details key={msg.id} className={`tool-pill ${msg.is_compressed ? "compressed-pill" : ""}`}>
                 <summary>
                   <Wrench size={13} />
                   <span className="tool-name">{msg.tool_name ?? "tool"}</span>
+                  {msg.is_compressed && <span className="mini-tag">圧縮済</span>}
                   <span className="tool-preview">
                     {msg.content.split("\n")[0].slice(0, 48)}
                   </span>
@@ -221,7 +256,25 @@ export function ChatTab({
         <div ref={endRef} />
       </div>
 
+      {voice.listening && (
+        <div className="voice-interim-bar">
+          <span className="voice-dot" />
+          <span>{voice.interimText || "音声を聞き取っています..."}</span>
+        </div>
+      )}
+
       <form className="composer" onSubmit={handleSubmit}>
+        <button
+          type="button"
+          className={`mic-btn ${voice.listening ? "listening" : ""}`}
+          disabled={!canSend || busy || !voice.isSupported}
+          onClick={() => void voice.toggle()}
+          title={voice.isSupported ? "音声入力" : "この環境では音声入力非対応"}
+          aria-label={voice.listening ? "Stop voice input" : "Start voice input"}
+        >
+          {voice.listening ? <MicOff size={18} /> : <Mic size={18} />}
+        </button>
+
         <textarea
           className="composer-input"
           rows={1}

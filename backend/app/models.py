@@ -59,6 +59,77 @@ class ApprovalDecisionRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=2000)
 
 
+class UpdateSessionModelsRequest(BaseModel):
+    model_name: str | None = Field(default=None, max_length=200)
+    plan_model_name: str | None = Field(default=None, max_length=200)
+
+
+class ModelInfo(BaseModel):
+    id: str
+    owned_by: str = ""
+    source: str = "strata"
+
+
+class ModelsListResponse(BaseModel):
+    models: list[ModelInfo] = Field(default_factory=list)
+    default_model: str
+    default_plan_model: str | None = None
+    strata_reachable: bool = False
+    error: str | None = None
+
+
+class ContextStatsResponse(BaseModel):
+    session_id: str
+    total_messages: int
+    uncompressed_messages: int
+    compressed_messages: int
+    estimated_chars: int
+    threshold_chars: int
+    has_summary: bool
+    context_summary: str = ""
+    compress_enabled: bool = True
+
+
+class CompressContextResponse(BaseModel):
+    compressed: bool
+    compressed_count: int
+    kept_count: int
+    before_chars: int
+    after_chars: int
+    summary: str = ""
+
+
+class PushKeys(BaseModel):
+    p256dh: str = Field(..., min_length=1)
+    auth: str = Field(..., min_length=1)
+
+
+class PushSubscribeRequest(BaseModel):
+    endpoint: str = Field(..., min_length=1, max_length=2048)
+    keys: PushKeys
+    user_agent: str = Field(default="", max_length=500)
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str = Field(..., min_length=1, max_length=2048)
+
+
+class PushConfigResponse(BaseModel):
+    enabled: bool
+    vapid_public_key: str = ""
+    subscription_count: int = 0
+
+
+class PushSubscriptionRecord(BaseModel):
+    id: str
+    endpoint: str
+    p256dh: str
+    auth: str
+    user_agent: str = ""
+    created_at: str
+    updated_at: str
+
+
 # --- Stored / Response DTOs ---
 
 
@@ -232,3 +303,5 @@ class HealthResponse(BaseModel):
     llm_base_url: str
     tailscale_host: str = ""
     preview_scheme: str = "http"
+    stt_available: bool = False
+    push_enabled: bool = False

@@ -6,7 +6,8 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+import httpx
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from app.agent.session_manager import SessionManager
@@ -26,6 +27,7 @@ from app.models import (
     CommandLogRecord,
     DiffResponse,
     HealthResponse,
+    ModelsListResponse,
     PreviewUrlItem,
     RollbackResponse,
     SessionDetail,
@@ -60,6 +62,7 @@ async def health(request: Request) -> HealthResponse:
     target = settings.target_project_path
     exists = target.exists() and target.is_dir()
     git_ok = await is_git_repo(target) if exists else False
+    push_service = getattr(request.app.state, "push_service", None)
     return HealthResponse(
         ok=True,
         project_name=target.name or str(target),
@@ -71,7 +74,79 @@ async def health(request: Request) -> HealthResponse:
         llm_base_url=settings.llm_base_url,
         tailscale_host=settings.tailscale_host,
         preview_scheme=settings.preview_scheme,
+        stt_available=bool(settings.stt_base_url.strip()),
+        push_enabled=bool(push_service and push_service.enabled),
     )
+
+
+@router.get("/models", response_model=ModelsListResponse)
+async def list_models(request: Request) -> ModelsListResponse:
+    settings, _, _, session_manager, _ = _get_deps(request)
+    llm_client = session_manager.llm_client
+    lister = getattr(llm_client, "list_models", None)
+    if callable(lister):
+        data = await lister()
+        return ModelsListResponse(**data)
+    fallback_ids = []
+    for mid in [settings.llm_model, settings.llm_plan_model, *settings.available_models_list]:
+        cleaned = (mid or "").strip()
+        if cleaned and cleaned not in fallback_ids:
+            fallback_ids.append(cleaned)
+    return ModelsListResponse(
+        models=[{"id": mid, "owned_by": "", "source": "config"} for mid in fallback_ids],
+        default_model=settings.llm_model,
+        default_plan_model=settings.llm_plan_model.strip() or None,
+        strata_reachable=False,
+        error="LLM client does not implement model listing.",
+    )
+
+
+@router.post("/audio/transcribe")
+async def transcribe_audio(
+    request: Request,
+    file: UploadFile = File(...),
+    language: str = Form(default="ja"),
+) -> dict:
+    """Optional server-side Whisper / OpenAI-compatible STT proxy when STT_BASE_URL is set."""
+    settings, _, _, _, _ = _get_deps(request)
+    stt_base = settings.stt_base_url.strip().rstrip("/")
+    if not stt_base:
+        raise HTTPException(
+            status_code=503,
+            detail="STT_BASE_URL is not configured. Use browser Web Speech API instead.",
+        )
+
+    endpoint = (
+        stt_base
+        if stt_base.endswith("/audio/transcriptions")
+        else f"{stt_base}/audio/transcriptions"
+    )
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+
+    files = {
+        "file": (
+            file.filename or "recording.webm",
+            content,
+            file.content_type or "audio/webm",
+        )
+    }
+    data = {
+        "model": settings.stt_model,
+        "language": language.split("-")[0] if language else "ja",
+    }
+    headers = {"Authorization": f"Bearer {settings.stt_api_key}"}
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(endpoint, headers=headers, files=files, data=data)
+            resp.raise_for_status()
+            payload = resp.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"STT transcription failed: {exc}") from exc
+
+    return {"text": str(payload.get("text", "")).strip()}
 
 
 @router.get("/events")

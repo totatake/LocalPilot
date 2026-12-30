@@ -53,6 +53,24 @@ class Settings(BaseSettings):
     allowed_project_roots: str = Field(default="")
     background_startup_wait_sec: float = Field(default=8.0)
 
+    # Phase 3: Model switching, context compression, STT fallback & Web Push
+    llm_plan_model: str = Field(default="")
+    llm_available_models: str = Field(default="")
+
+    context_compress_enabled: bool = Field(default=True)
+    context_compress_char_threshold: int = Field(default=24000)
+    context_compress_min_messages: int = Field(default=12)
+    context_compress_keep_recent: int = Field(default=6)
+
+    stt_base_url: str = Field(default="")
+    stt_api_key: str = Field(default="local-dummy-key")
+    stt_model: str = Field(default="whisper-1")
+
+    push_enabled: bool = Field(default=True)
+    vapid_public_key: str = Field(default="")
+    vapid_private_key: str = Field(default="")
+    vapid_subject: str = Field(default="mailto:localpilot@localhost")
+
     @property
     def target_project_path(self) -> Path:
         return Path(self.target_project_dir).expanduser().resolve()
@@ -82,3 +100,10 @@ class Settings(BaseSettings):
             for item in raw.split(",")
             if item.strip()
         ]
+
+    @property
+    def available_models_list(self) -> list[str]:
+        raw = self.llm_available_models.strip()
+        if not raw:
+            return []
+        return [item.strip() for item in raw.split(",") if item.strip()]

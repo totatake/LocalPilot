@@ -131,6 +131,63 @@ class OpenAICompatibleLLMClient:
             return base
         return f"{base}/chat/completions"
 
+    def _models_endpoint(self) -> str:
+        base = self.settings.llm_base_url.rstrip("/")
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")]
+        return f"{base}/models"
+
+    async def list_models(self) -> dict[str, Any]:
+        """Query Strata/OpenAI-compatible /models and merge configured fallback models."""
+        merged: dict[str, dict[str, str]] = {}
+        strata_reachable = False
+        error: str | None = None
+
+        headers = {"Authorization": f"Bearer {self.settings.llm_api_key}"}
+        timeout = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.get(self._models_endpoint(), headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+                raw_items = data.get("data") if isinstance(data, dict) else None
+                if isinstance(raw_items, list):
+                    strata_reachable = True
+                    for item in raw_items:
+                        if not isinstance(item, dict):
+                            continue
+                        mid = str(item.get("id", "")).strip()
+                        if not mid:
+                            continue
+                        merged[mid] = {
+                            "id": mid,
+                            "owned_by": str(item.get("owned_by", "") or ""),
+                            "source": "strata",
+                        }
+        except Exception as exc:
+            error = str(exc)
+
+        for configured in [
+            self.settings.llm_model,
+            self.settings.llm_plan_model,
+            *self.settings.available_models_list,
+        ]:
+            mid = (configured or "").strip()
+            if mid and mid not in merged:
+                merged[mid] = {
+                    "id": mid,
+                    "owned_by": "",
+                    "source": "config",
+                }
+
+        return {
+            "models": list(merged.values()),
+            "default_model": self.settings.llm_model,
+            "default_plan_model": self.settings.llm_plan_model.strip() or None,
+            "strata_reachable": strata_reachable,
+            "error": error,
+        }
+
     async def complete(
         self,
         messages: list[dict[str, Any]],

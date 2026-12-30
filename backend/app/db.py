@@ -19,6 +19,7 @@ from app.models import (
     CommandStatus,
     MessageRecord,
     ProjectRecord,
+    PushSubscriptionRecord,
     SessionDetail,
     SessionState,
     SessionSummary,
@@ -117,6 +118,16 @@ CREATE TABLE IF NOT EXISTS command_logs (
     preview_urls_json TEXT NOT NULL DEFAULT '[]',
     started_at TEXT NOT NULL,
     finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
@@ -562,6 +573,34 @@ class Database:
                 (state.value, error_message, now, session_id),
             )
             await self.conn.commit()
+
+    async def update_session_models(
+        self,
+        session_id: str,
+        *,
+        model_name: str | None = None,
+        plan_model_name: str | None = None,
+        clear_plan_model: bool = False,
+    ) -> SessionDetail | None:
+        now = utc_now_iso()
+        async with self._write_lock:
+            if model_name is not None:
+                await self.conn.execute(
+                    "UPDATE sessions SET model_name = ?, updated_at = ? WHERE id = ?",
+                    (model_name.strip(), now, session_id),
+                )
+            if clear_plan_model:
+                await self.conn.execute(
+                    "UPDATE sessions SET plan_model_name = NULL, updated_at = ? WHERE id = ?",
+                    (now, session_id),
+                )
+            elif plan_model_name is not None:
+                await self.conn.execute(
+                    "UPDATE sessions SET plan_model_name = ?, updated_at = ? WHERE id = ?",
+                    (plan_model_name.strip() or None, now, session_id),
+                )
+            await self.conn.commit()
+        return await self.get_session(session_id)
 
     async def update_session_title(self, session_id: str, title: str) -> None:
         now = utc_now_iso()
@@ -1055,3 +1094,77 @@ class Database:
             )
             await self.conn.commit()
             return int(cur.rowcount or 0)
+
+    # --- Push subscriptions ---
+
+    async def upsert_push_subscription(
+        self,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        user_agent: str = "",
+    ) -> PushSubscriptionRecord:
+        now = utc_now_iso()
+        async with self._write_lock:
+            async with self.conn.execute(
+                "SELECT id, created_at FROM push_subscriptions WHERE endpoint = ?",
+                (endpoint,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                sub_id = str(row["id"])
+                created_at = str(row["created_at"])
+                await self.conn.execute(
+                    """
+                    UPDATE push_subscriptions
+                    SET p256dh = ?, auth = ?, user_agent = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (p256dh, auth, user_agent, now, sub_id),
+                )
+            else:
+                sub_id = str(uuid.uuid4())
+                created_at = now
+                await self.conn.execute(
+                    """
+                    INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (sub_id, endpoint, p256dh, auth, user_agent, created_at, now),
+                )
+            await self.conn.commit()
+        return PushSubscriptionRecord(
+            id=sub_id,
+            endpoint=endpoint,
+            p256dh=p256dh,
+            auth=auth,
+            user_agent=user_agent,
+            created_at=created_at,
+            updated_at=now,
+        )
+
+    async def delete_push_subscription(self, endpoint: str) -> bool:
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
+            )
+            await self.conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def list_push_subscriptions(self) -> list[PushSubscriptionRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM push_subscriptions ORDER BY updated_at DESC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [
+            PushSubscriptionRecord(
+                id=r["id"],
+                endpoint=r["endpoint"],
+                p256dh=r["p256dh"],
+                auth=r["auth"],
+                user_agent=r["user_agent"],
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+            )
+            for r in rows
+        ]

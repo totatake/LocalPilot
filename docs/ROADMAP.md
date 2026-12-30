@@ -33,13 +33,20 @@
 
 ---
 
-## Phase 3：快適化・ローカル LLM の弱点補強（予定）
+## Phase 3：快適化・ローカル LLM の弱点補強（実装済み）
 
 - **モデル動的切り替え**:
-  - Strata 側の利用可能モデル一覧を取得し、スマホ UI から `model_name`（Execute 用高速モデル）および `plan_model_name`（Plan 用推論モデル）をセッション単位／モード単位で動的切り替え（DB カラムと `LLMClientProtocol.complete(..., model=...)` は整備済み）。
+  - `GET /api/models` で Strata 等の OpenAI 互換 `/models` エンドポイントを取得（到達不可時は `.env` 設定へ自動フォールバック）。
+  - `PATCH /api/sessions/{session_id}/models` と `SettingsModal` から、`model_name`（Execute 用）および `plan_model_name`（Plan 用）をセッション単位／モード単位で動的切り替え。
 - **コンテキスト自動圧縮**:
-  - トークン数／メッセージ数の閾値超過時に、古いツール実行結果・会話履歴を自動要約して `sessions.context_summary` に保存し、`messages.is_compressed = 1` にマークしてコンテキスト溢れと速度低下を防止（DB ヘルパーとプロンプト除外処理は整備済み）。
+  - `backend/app/agent/context_compressor.py` がメッセージ数・推定文字数の閾値超過時に、古い会話履歴・ツール結果を LLM 要約（失敗時は抽出型フォールバック）して `sessions.context_summary` に保存し、`messages.is_compressed = 1` にマーク。
+  - `assistant(tool_calls)` と `role="tool"` の組を分断しない安全カットオフ（`find_safe_compression_cutoff`）を実装。
+  - `GET /api/sessions/{session_id}/context` と `POST /api/sessions/{session_id}/compress` による統計確認・手動圧縮、`context_compressed` SSE 通知、UI バナー表示に対応。
 - **音声入力**:
-  - Android スマホのマイク（Web Speech API またはローカル Whisper エンドポイント）からプロンプトを音声入力。
+  - `frontend/src/hooks/useVoiceInput.ts` による Web Speech API（`ja-JP` / `en-US`、リアルタイム途中経過表示）を搭載。
+  - `STT_BASE_URL` 設定時は `MediaRecorder` → `POST /api/audio/transcribe` の OpenAI 互換 Whisper プロキシへフォールバック可能。
 - **Web Push 通知**:
-  - `EventBus.register_hook()` に Web Push ディスパッチャを接続し、バックグラウンド実行中の「計画承認待ち」「ツール承認待ち」「タスク完了／エラー」をスマホへ通知。
+  - `backend/app/push_service.py`（EC P-256 VAPID 鍵自動生成・永続化、HTTP `404`/`410` 購読自動削除）と `backend/app/routers/push.py`（`/api/push/{config,subscribe,unsubscribe,test}`）を実装。
+  - `EventBus.register_hook()` に接続し、「計画承認待ち」「ツール承認待ち」「タスク完了」「エラー発生」を通知。
+  - `frontend/public/sw.js` の `push` / `notificationclick` により、通知タップで対象セッション・タブへ遷移。
+

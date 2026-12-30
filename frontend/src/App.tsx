@@ -9,6 +9,7 @@ import { ChatTab } from "./components/ChatTab";
 import { DiffTab } from "./components/DiffTab";
 import { HeaderBar } from "./components/HeaderBar";
 import { PlanTab } from "./components/PlanTab";
+import { SettingsModal } from "./components/SettingsModal";
 import { TabBar } from "./components/TabBar";
 import { TerminalTab } from "./components/TerminalTab";
 import { WorkspaceDrawer } from "./components/WorkspaceDrawer";
@@ -16,10 +17,13 @@ import type {
   ApprovalRecord,
   CommandLogRecord,
   CommandStatus,
+  ContextStatsResponse,
   DiffResponse,
   MessageRecord,
+  ModelsListResponse,
   PreviewUrlItem,
   ProjectRecord,
+  PushConfigResponse,
   SSEConnectionStatus,
   SSEEventEnvelope,
   SessionDetail,
@@ -39,10 +43,13 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
+const VALID_TABS = new Set<TabId>(["chat", "plan", "diff", "terminal"]);
+
 export function App() {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [activeProjectFilter, setActiveProjectFilter] = useState<string>("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -53,6 +60,9 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [planMarkdown, setPlanMarkdown] = useState("");
   const [planVersion, setPlanVersion] = useState(0);
+  const [currentModel, setCurrentModel] = useState("");
+  const [currentPlanModel, setCurrentPlanModel] = useState<string | null>(null);
+  const [contextSummary, setContextSummary] = useState("");
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRecord | null>(null);
   const [streaming, setStreaming] = useState<StreamingBuffer | null>(null);
@@ -62,6 +72,18 @@ export function App() {
   const [commands, setCommands] = useState<CommandLogRecord[]>([]);
   const [commandsLoading, setCommandsLoading] = useState(false);
   const [previews, setPreviews] = useState<PreviewUrlItem[]>([]);
+
+  const [modelsInfo, setModelsInfo] = useState<ModelsListResponse | null>(null);
+  const [contextStats, setContextStats] = useState<ContextStatsResponse | null>(null);
+  const [pushConfig, setPushConfig] = useState<PushConfigResponse | null>(null);
+  const [sttAvailable, setSttAvailable] = useState(false);
+  const [voiceLang, setVoiceLang] = useState<string>(() => {
+    try {
+      return localStorage.getItem("localpilot:voiceLang") || "ja-JP";
+    } catch {
+      return "ja-JP";
+    }
+  });
 
   const [sseStatus, setSseStatus] = useState<SSEConnectionStatus>("disconnected");
   const [busy, setBusy] = useState(false);
@@ -86,6 +108,34 @@ export function App() {
     setProjects(projList);
     setSessions(sessList);
     return { projList, sessList };
+  }, []);
+
+  const refreshModels = useCallback(async () => {
+    try {
+      const info = await api.listModels();
+      setModelsInfo(info);
+    } catch (err) {
+      showToast(`モデル一覧取得エラー: ${(err as Error).message}`);
+    }
+  }, [showToast]);
+
+  const refreshContextStats = useCallback(async (sessionId: string) => {
+    try {
+      const stats = await api.getContextStats(sessionId);
+      setContextStats(stats);
+      setContextSummary(stats.context_summary);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const refreshPushConfig = useCallback(async () => {
+    try {
+      const cfg = await api.getPushConfig();
+      setPushConfig(cfg);
+    } catch {
+      // ignore transient errors
+    }
   }, []);
 
   const loadDiff = useCallback(
@@ -122,43 +172,53 @@ export function App() {
     [showToast]
   );
 
-  const handleOverviewEvent = useCallback(
-    (ev: SSEEventEnvelope) => {
-      if (!ev.session_id) return;
-      const sid = ev.session_id;
-      const p = ev.payload;
+  const handleOverviewEvent = useCallback((ev: SSEEventEnvelope) => {
+    if (!ev.session_id) return;
+    const sid = ev.session_id;
+    const p = ev.payload;
 
-      if (ev.type === "state_changed") {
-        const next = p.state as SessionState;
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === sid
-              ? {
-                  ...s,
-                  state: next,
-                  is_running: next === "PLANNING" || next === "EXECUTING",
-                  error_message: (p.error_message as string | null) ?? null,
-                }
-              : s
-          )
-        );
-        void api.listProjects().then(setProjects).catch(() => {});
-      } else if (ev.type === "session_updated" && typeof p.title === "string") {
-        const title = p.title;
-        setSessions((prev) =>
-          prev.map((s) => (s.id === sid ? { ...s, title } : s))
-        );
-      } else if (
-        ev.type === "approval_requested" ||
-        ev.type === "approval_resolved" ||
-        ev.type === "preview_url_detected" ||
-        ev.type === "command_finished"
-      ) {
-        void api.listSessions().then(setSessions).catch(() => {});
-      }
-    },
-    []
-  );
+    if (ev.type === "state_changed") {
+      const next = p.state as SessionState;
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sid
+            ? {
+                ...s,
+                state: next,
+                is_running: next === "PLANNING" || next === "EXECUTING",
+                error_message: (p.error_message as string | null) ?? null,
+              }
+            : s
+        )
+      );
+      void api.listProjects().then(setProjects).catch(() => {});
+    } else if (ev.type === "session_updated") {
+      const title = typeof p.title === "string" ? p.title : undefined;
+      const modelName = typeof p.model_name === "string" ? p.model_name : undefined;
+      const hasPlanModel = "plan_model_name" in p;
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sid
+            ? {
+                ...s,
+                ...(title ? { title } : {}),
+                ...(modelName !== undefined ? { model_name: modelName } : {}),
+                ...(hasPlanModel
+                  ? { plan_model_name: (p.plan_model_name as string | null) ?? null }
+                  : {}),
+              }
+            : s
+        )
+      );
+    } else if (
+      ev.type === "approval_requested" ||
+      ev.type === "approval_resolved" ||
+      ev.type === "preview_url_detected" ||
+      ev.type === "command_finished"
+    ) {
+      void api.listSessions().then(setSessions).catch(() => {});
+    }
+  }, []);
 
   const handleSSEEvent = useCallback(
     (sessionId: string, ev: SSEEventEnvelope) => {
@@ -172,12 +232,31 @@ export function App() {
           break;
         }
         case "session_updated": {
-          const title = p.title as string | undefined;
-          if (title) {
+          if (typeof p.title === "string") {
+            const title = p.title;
             setSessions((prev) =>
               prev.map((s) => (s.id === sessionId ? { ...s, title } : s))
             );
           }
+          if (typeof p.model_name === "string") {
+            setCurrentModel(p.model_name);
+          }
+          if ("plan_model_name" in p) {
+            setCurrentPlanModel((p.plan_model_name as string | null) ?? null);
+          }
+          break;
+        }
+        case "context_compressed": {
+          const summary = String(p.summary ?? "");
+          setContextSummary(summary);
+          void refreshContextStats(sessionId);
+          void api
+            .getSession(sessionId)
+            .then((d) => setMessages(d.messages))
+            .catch(() => {});
+          showToast(
+            `コンテキストを自動圧縮しました（${Number(p.compressed_count ?? 0)}件要約）`
+          );
           break;
         }
         case "reasoning_delta": {
@@ -372,7 +451,7 @@ export function App() {
           break;
       }
     },
-    [loadDiff, showToast]
+    [loadDiff, refreshContextStats, showToast]
   );
 
   const hydrateSession = useCallback(
@@ -394,11 +473,18 @@ export function App() {
       setErrorMessage(detail.error_message);
       setPlanMarkdown(detail.plan_markdown);
       setPlanVersion(detail.plan_version);
+      setCurrentModel(detail.model_name);
+      setCurrentPlanModel(detail.plan_model_name);
+      setContextSummary(detail.context_summary);
       setMessages(detail.messages);
       setPendingApproval(detail.pending_approval);
       setStoredLastEventId(detail.id, detail.latest_event_id);
 
-      await Promise.all([loadDiff(detail.id), loadCommandsAndPreviews(detail.id)]);
+      await Promise.all([
+        loadDiff(detail.id),
+        loadCommandsAndPreviews(detail.id),
+        refreshContextStats(detail.id),
+      ]);
 
       const stream = new SessionEventStream({
         sessionId: detail.id,
@@ -409,8 +495,25 @@ export function App() {
       streamRef.current = stream;
       stream.start();
     },
-    [handleSSEEvent, loadCommandsAndPreviews, loadDiff]
+    [handleSSEEvent, loadCommandsAndPreviews, loadDiff, refreshContextStats]
   );
+
+  // Listen to Service Worker NAVIGATE_SESSION messages from Push notification clicks
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onSwMessage = (ev: MessageEvent) => {
+      const data = ev.data as { type?: string; sessionId?: string; tab?: string } | null;
+      if (!data || data.type !== "NAVIGATE_SESSION") return;
+      if (data.tab && VALID_TABS.has(data.tab as TabId)) {
+        setActiveTab(data.tab as TabId);
+      }
+      if (data.sessionId) {
+        void hydrateSession(data.sessionId).catch(() => {});
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onSwMessage);
+  }, [hydrateSession]);
 
   useEffect(() => {
     const onBeforeInstall = (e: Event) => {
@@ -431,12 +534,23 @@ export function App() {
         ]);
         if (!mounted) return;
         setProjectName(health.project_name);
+        setSttAvailable(health.stt_available);
+        void refreshPushConfig();
 
         const overview = new OverviewEventStream(handleOverviewEvent);
         overviewRef.current = overview;
         overview.start();
 
-        if (sessList.length > 0) {
+        const params = new URLSearchParams(window.location.search);
+        const paramSession = params.get("session");
+        const paramTab = params.get("tab") as TabId | null;
+        if (paramTab && VALID_TABS.has(paramTab)) {
+          setActiveTab(paramTab);
+        }
+
+        if (paramSession && sessList.some((s) => s.id === paramSession)) {
+          await hydrateSession(paramSession);
+        } else if (sessList.length > 0) {
           await hydrateSession(sessList[0].id);
         } else {
           const created = await api.createSession("New Session", "default");
@@ -454,7 +568,13 @@ export function App() {
       streamRef.current?.stop();
       overviewRef.current?.stop();
     };
-  }, [handleOverviewEvent, hydrateSession, refreshProjectsAndSessions, showToast]);
+  }, [
+    handleOverviewEvent,
+    hydrateSession,
+    refreshProjectsAndSessions,
+    refreshPushConfig,
+    showToast,
+  ]);
 
   const activePreviews = useMemo(
     () => previews.filter((p) => p.active),
@@ -479,6 +599,102 @@ export function App() {
     if (!installPrompt) return;
     await installPrompt.prompt();
     setInstallPrompt(null);
+  };
+
+  const handleOpenSettings = () => {
+    setSettingsOpen(true);
+    void refreshModels();
+    void refreshPushConfig();
+    if (activeSessionId) {
+      void refreshContextStats(activeSessionId);
+    }
+  };
+
+  const handleSaveModels = async (modelName: string, planModelName: string) => {
+    if (!activeSessionId) return;
+    setBusy(true);
+    try {
+      const updated = await api.updateSessionModels(
+        activeSessionId,
+        modelName,
+        planModelName
+      );
+      setCurrentModel(updated.model_name);
+      setCurrentPlanModel(updated.plan_model_name);
+      await refreshProjectsAndSessions();
+      showToast("セッションの使用モデルを更新しました");
+    } catch (err) {
+      showToast(`モデル変更エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompressContext = async () => {
+    if (!activeSessionId) return;
+    setBusy(true);
+    try {
+      const res = await api.compressContext(activeSessionId);
+      if (res.compressed) {
+        setContextSummary(res.summary);
+        const detail = await api.getSession(activeSessionId);
+        setMessages(detail.messages);
+        showToast(
+          `${res.compressed_count}件を圧縮しました（${res.before_chars} → ${res.after_chars} chars）`
+        );
+      } else {
+        showToast("圧縮対象となる古いメッセージがありません");
+      }
+      await refreshContextStats(activeSessionId);
+    } catch (err) {
+      showToast(`圧縮エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubscribePush = async (sub: PushSubscriptionJSON) => {
+    setBusy(true);
+    try {
+      await api.subscribePush(sub);
+      await refreshPushConfig();
+      showToast("Web Push 通知を有効化しました");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnsubscribePush = async (endpoint: string) => {
+    setBusy(true);
+    try {
+      await api.unsubscribePush(endpoint);
+      await refreshPushConfig();
+      showToast("Web Push 通知を解除しました");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setBusy(true);
+    try {
+      const res = await api.sendTestPush();
+      showToast(`テスト通知送信: 成功 ${res.sent} / 失敗 ${res.failed}`);
+      await refreshPushConfig();
+    } catch (err) {
+      showToast(`テスト通知エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVoiceLangChange = (lang: string) => {
+    setVoiceLang(lang);
+    try {
+      localStorage.setItem("localpilot:voiceLang", lang);
+    } catch {
+      // ignore
+    }
   };
 
   const handleSelectSession = async (sessionId: string) => {
@@ -658,6 +874,7 @@ export function App() {
           void refreshProjectsAndSessions();
           setDrawerOpen(true);
         }}
+        onOpenSettings={handleOpenSettings}
         onSelectSession={(id) => void handleSelectSession(id)}
         onCreateSession={() => void handleCreateSession()}
         onCancel={() => void handleCancel()}
@@ -684,13 +901,17 @@ export function App() {
             streaming={streaming}
             state={state}
             errorMessage={errorMessage}
+            contextSummary={contextSummary}
             pendingApproval={pendingApproval}
             activePreviews={activePreviews}
+            voiceLang={voiceLang}
+            sttAvailable={sttAvailable}
             busy={busy}
             onSendMessage={handleSendMessage}
             onDecideApproval={handleDecideApproval}
             onStopPreview={handleStopCommand}
             onCopyUrl={(url) => showToast(`コピーしました: ${url}`)}
+            onToast={showToast}
             onOpenPlanTab={() => setActiveTab("plan")}
           />
         )}
@@ -755,6 +976,30 @@ export function App() {
         onCreateSession={handleCreateSession}
         onCancelSession={handleCancel}
         onDeleteSession={handleDeleteSession}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        sessionId={activeSessionId}
+        currentModel={currentModel}
+        currentPlanModel={currentPlanModel}
+        modelsInfo={modelsInfo}
+        contextStats={contextStats}
+        pushConfig={pushConfig}
+        voiceLang={voiceLang}
+        busy={busy}
+        onClose={() => setSettingsOpen(false)}
+        onRefreshModels={refreshModels}
+        onSaveModels={handleSaveModels}
+        onRefreshContext={() =>
+          activeSessionId ? refreshContextStats(activeSessionId) : Promise.resolve()
+        }
+        onCompressContext={handleCompressContext}
+        onSubscribePush={handleSubscribePush}
+        onUnsubscribePush={handleUnsubscribePush}
+        onTestPush={handleTestPush}
+        onVoiceLangChange={handleVoiceLangChange}
+        onToast={showToast}
       />
 
       {toast && (

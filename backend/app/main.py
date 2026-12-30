@@ -17,12 +17,14 @@ from app.db import Database
 from app.event_bus import EventBus
 from app.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
 from app.preview_detector import PreviewProcessManager
-from app.routers import projects, sessions, workspace
+from app.push_service import PushNotificationService, PushSender
+from app.routers import projects, push, sessions, workspace
 
 
 def create_app(
     settings: Settings | None = None,
     llm_client: LLMClientProtocol | None = None,
+    push_sender: PushSender | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
 
@@ -34,6 +36,10 @@ def create_app(
         await db.ensure_default_project(cfg.target_project_path)
 
         event_bus = EventBus(db)
+        push_service = PushNotificationService(db, cfg, sender=push_sender)
+        push_service.initialize()
+        event_bus.register_hook(push_service.handle_event)
+
         preview_manager = PreviewProcessManager()
         client = llm_client or OpenAICompatibleLLMClient(cfg)
         session_manager = SessionManager(
@@ -43,6 +49,7 @@ def create_app(
         app.state.settings = cfg
         app.state.db = db
         app.state.event_bus = event_bus
+        app.state.push_service = push_service
         app.state.preview_manager = preview_manager
         app.state.session_manager = session_manager
         app.state.agent_manager = session_manager
@@ -54,7 +61,7 @@ def create_app(
             await session_manager.shutdown()
             await db.close()
 
-    app = FastAPI(title="LocalPilot", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="LocalPilot", version="0.3.0", lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -66,6 +73,7 @@ def create_app(
     )
 
     app.include_router(projects.router)
+    app.include_router(push.router)
     app.include_router(sessions.router)
     app.include_router(workspace.router)
 
