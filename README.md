@@ -31,6 +31,7 @@
 
 ```text
 LocalPilot/
+├── localpilot                   # 統合管理CLI（setup / start / stop / update / tailscale / link / service）
 ├── .env.example
 ├── .gitignore
 ├── README.md
@@ -86,7 +87,35 @@ LocalPilot/
 
 ## セットアップ手順
 
-### 1. 環境変数ファイルの作成
+### かんたんセットアップ（推奨：`./localpilot` CLI）
+
+対話形式で `.env` 作成（LLM ポート自動検知・モデル一覧選択・`PROJECT_BASE_DIR`・`PORT`・Tailscale Serve 自動設定）、Python/Node 依存導入、`frontend/dist` ビルドまで一括で完了します。
+
+```bash
+cd ~/LocalPilot
+./localpilot setup
+./localpilot link    # 任意: ~/.local/bin/localpilot を作成し、どのディレクトリからでも起動可能に
+```
+
+### 日常の操作コマンド
+
+```bash
+./localpilot start              # 差分があれば自動ビルド/依存更新してバックグラウンド起動（TAILSCALE_SERVE=true ならHTTPS設定も自動実行）
+./localpilot status             # PID・ヘルスチェック・モデル接続・Tailscale Serve 状態を表示
+./localpilot logs -f            # ログをリアルタイム表示
+./localpilot stop               # バックグラウンドサーバーを停止（--tailscale-off で Serve も解除）
+./localpilot update             # git pull --ff-only → 依存更新 → 差分時のみフロントエンド再ビルド → 稼働中なら再起動
+./localpilot tailscale on       # Tailnet 限定 HTTPS を有効化（off / status も可。Funnel は使いません）
+./localpilot service install    # 任意: WSL2 の systemd --user 自動起動サービスを登録
+```
+
+> `.env` に `TAILSCALE_SERVE=true`（必要なら `TAILSCALE_SERVE_PORT=443`）を設定しておくと、`./localpilot start` だけで毎回 Tailscale Serve も自動設定されます。
+
+---
+
+### 手動セットアップ（リファレンス）
+
+#### 1. 環境変数ファイルの作成
 
 ```bash
 cp .env.example .env
@@ -104,7 +133,9 @@ LLM_MODEL=qwen2.5-coder-32b-instruct
 PROJECT_BASE_DIR=/home/user/projects
 # ALLOWED_PROJECT_ROOTS=/home/user/projects
 
-# ライブプレビュー（任意）
+# Tailscale Serve & ライブプレビュー（任意。Funnel は使用しません）
+# TAILSCALE_SERVE=false
+# TAILSCALE_SERVE_PORT=443
 # TAILSCALE_HOST=my-pc.tailxxxx.ts.net
 # PREVIEW_SCHEME=http
 # BACKGROUND_STARTUP_WAIT_SEC=8
@@ -136,7 +167,7 @@ PROJECT_BASE_DIR=/home/user/projects
 > - `TAILSCALE_HOST` を空のままにすると、スマホからアクセスしているホスト名（LAN IP や Tailscale IP）を自動利用してプレビュー URL を生成します。
 > - `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` を空のままにすると、`DATA_DIR`（既定 `./backend/data`）へ EC P-256 鍵ペアを自動生成して再利用します。
 
-### 2. バックエンドのセットアップ
+#### 2. バックエンドのセットアップ
 
 ```bash
 cd backend
@@ -153,7 +184,7 @@ uv venv backend/.venv
 uv pip install --python backend/.venv/bin/python -r backend/requirements.txt
 ```
 
-### 3. フロントエンドのセットアップ
+#### 3. フロントエンドのセットアップ
 
 ```bash
 cd frontend
@@ -168,7 +199,7 @@ cd ..
 
 ### A. 単一ポート本番モード（Android スマホ接続におすすめ）
 
-`frontend/dist` がビルド済みであれば、FastAPI 単独で API・SSE・UI のすべてを 1 ポート（既定 `8000`）で配信します。`.env` の相対パス（`./backend/data/...`）が揃うよう、リポジトリルートから起動してください。
+通常は `./localpilot start`（フォアグラウンド実行なら `./localpilot run`）だけで起動できます。手動で起動する場合は、`.env` の相対パス（`./backend/data/...`）が揃うようリポジトリルートから実行してください。
 
 ```bash
 cd ~/LocalPilot
@@ -183,7 +214,7 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 
 - PC ブラウザ: `http://127.0.0.1:8000`
 - Android スマホ（同一 LAN 内・HTTP）: `http://<PCのローカルIP>:8000`
-- 外出先から接続する場合 / Android で PWA インストール・Web Push・音声入力を使う場合: **Tailscale** の閉域ネットワーク（Tailnet）内で HTTPS 化する **`tailscale serve --bg 8000`** を使用してください（Tailscale 管理画面の DNS 設定で **MagicDNS** と **HTTPS Certificates** を有効にするだけで利用できます）。**Tailscale Funnel はインターネット全体へ公開されてしまうため絶対に有効にしないでください。**
+- 外出先から接続する場合 / Android で PWA インストール・Web Push・音声入力を使う場合: **Tailscale** の閉域ネットワーク（Tailnet）内で HTTPS 化する **`./localpilot tailscale on`**（内部で `tailscale serve --bg --https=443 http://127.0.0.1:8000` を実行）を使用してください（Tailscale 管理画面の DNS 設定で **MagicDNS** と **HTTPS Certificates** を有効にするだけで利用できます）。**Tailscale Funnel はインターネット全体へ公開されてしまうため絶対に有効にしないでください。**
 
 ### B. 開発モード（ホットリロード）
 

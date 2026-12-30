@@ -1,0 +1,950 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve REPO_ROOT even when invoked via symlink (e.g. ~/.local/bin/localpilot)
+resolve_repo_root() {
+  local src="${BASH_SOURCE[0]}"
+  while [ -L "$src" ]; do
+    local dir
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+REPO_ROOT="$(resolve_repo_root)"
+BACKEND_DIR="$REPO_ROOT/backend"
+FRONTEND_DIR="$REPO_ROOT/frontend"
+VENV_DIR="$BACKEND_DIR/.venv"
+ENV_FILE="${LOCALPILOT_ENV_FILE:-$REPO_ROOT/.env}"
+
+# --- Safe .env helpers (no eval, no fragile sed escaping) ---
+
+env_get() {
+  local key="$1"
+  local default_val="${2:-}"
+  if [ ! -f "$ENV_FILE" ]; then
+    printf '%s' "$default_val"
+    return 0
+  fi
+  python3 - "$ENV_FILE" "$key" "$default_val" <<'PY'
+import sys
+path, target, default = sys.argv[1], sys.argv[2].lower(), sys.argv[3]
+found = None
+with open(path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\r\n").strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip().lower() == target:
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            found = v
+print(default if found is None else found, end="")
+PY
+}
+
+env_set() {
+  local key="$1"
+  local value="$2"
+  mkdir -p "$(dirname "$ENV_FILE")"
+  if [ ! -f "$ENV_FILE" ]; then
+    : > "$ENV_FILE"
+  fi
+  python3 - "$ENV_FILE" "$key" "$value" <<'PY'
+import re, sys
+path, key, value = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.read().splitlines()
+
+active_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
+comment_re = re.compile(rf"^\s*#\s*{re.escape(key)}\s*=")
+new_line = f"{key}={value}"
+
+replaced = False
+out = []
+for line in lines:
+    if active_re.match(line):
+        if not replaced:
+            out.append(new_line)
+            replaced = True
+        continue
+    if not replaced and comment_re.match(line):
+        out.append(new_line)
+        replaced = True
+        continue
+    out.append(line)
+
+if not replaced:
+    if out and out[-1].strip():
+        out.append("")
+    out.append(new_line)
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+PY
+}
+
+export_env_file() {
+  if [ ! -f "$ENV_FILE" ]; then
+    return 0
+  fi
+  while IFS= read -r -d '' key && IFS= read -r -d '' val; do
+    case "$key" in
+      LOCALPILOT_*) continue ;;
+    esac
+    export "${key}=${val}"
+  done < <(python3 - "$ENV_FILE" <<'PY'
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\r\n").strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if not k or not all(c.isalnum() or c == "_" for c in k):
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        sys.stdout.write(k + "\0" + v + "\0")
+PY
+  )
+}
+
+resolve_path_rel() {
+  local p="$1"
+  python3 - "$REPO_ROOT" "$p" <<'PY'
+import os, sys
+root, raw = sys.argv[1], sys.argv[2]
+expanded = os.path.expanduser(raw)
+if not os.path.isabs(expanded):
+    expanded = os.path.join(root, expanded)
+print(os.path.realpath(expanded), end="")
+PY
+}
+
+load_runtime_paths() {
+  HOST="$(env_get HOST "0.0.0.0")"
+  PORT="$(env_get PORT "8000")"
+  DATA_DIR_RAW="$(env_get DATA_DIR "./backend/data")"
+  DATA_DIR_ABS="$(resolve_path_rel "$DATA_DIR_RAW")"
+  PID_FILE="$DATA_DIR_ABS/localpilot.pid"
+  LOG_FILE="$DATA_DIR_ABS/localpilot.log"
+  TS_HTTPS_PORT="$(env_get TAILSCALE_SERVE_PORT "443")"
+  TS_SERVE_ENABLED="$(env_get TAILSCALE_SERVE "false")"
+}
+
+load_runtime_paths
+
+is_true() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+file_sha256() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(65536), b""):
+        h.update(chunk)
+print(h.hexdigest(), end="")
+PY
+}
+
+is_running() {
+  if [ ! -f "$PID_FILE" ]; then
+    return 1
+  fi
+  local pid
+  pid="$(tr -d '[:space:]' < "$PID_FILE" || true)"
+  if [ -z "$pid" ] || ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
+read_pid() {
+  if [ -f "$PID_FILE" ]; then
+    tr -d '[:space:]' < "$PID_FILE" || true
+  fi
+}
+
+# --- Dependency & build helpers ---
+
+ensure_env_file() {
+  if [ ! -f "$ENV_FILE" ]; then
+    if [ -f "$REPO_ROOT/.env.example" ]; then
+      mkdir -p "$(dirname "$ENV_FILE")"
+      cp "$REPO_ROOT/.env.example" "$ENV_FILE"
+      echo "[localpilot] Created $ENV_FILE from .env.example"
+    else
+      echo "[localpilot] ERROR: $ENV_FILE and .env.example not found." >&2
+      exit 1
+    fi
+  fi
+  load_runtime_paths
+}
+
+ensure_backend_deps() {
+  local force="${1:-0}"
+  local req_file="$BACKEND_DIR/requirements.txt"
+  local stamp_file="$VENV_DIR/.requirements.sha256"
+  local uvicorn_bin="$VENV_DIR/bin/uvicorn"
+
+  local req_hash
+  req_hash="$(file_sha256 "$req_file")"
+
+  if [ ! -x "$uvicorn_bin" ] || [ "$force" = "1" ]; then
+    echo "[localpilot] Setting up backend virtualenv..."
+    if [ ! -x "$VENV_DIR/bin/python" ]; then
+      if command -v uv >/dev/null 2>&1; then
+        uv venv "$VENV_DIR"
+      else
+        python3 -m venv "$VENV_DIR"
+      fi
+    fi
+    if command -v uv >/dev/null 2>&1; then
+      uv pip install --python "$VENV_DIR/bin/python" -r "$req_file"
+    else
+      "$VENV_DIR/bin/pip" install --upgrade pip
+      "$VENV_DIR/bin/pip" install -r "$req_file"
+    fi
+    printf '%s\n' "$req_hash" > "$stamp_file"
+    return 0
+  fi
+
+  local need_install=0
+  if [ -f "$stamp_file" ]; then
+    local saved_hash
+    saved_hash="$(tr -d '[:space:]' < "$stamp_file" || true)"
+    if [ "$saved_hash" != "$req_hash" ]; then
+      need_install=1
+    fi
+  elif [ "$req_file" -nt "$uvicorn_bin" ]; then
+    need_install=1
+  else
+    # Existing healthy venv created manually; record current hash to avoid reinstall
+    printf '%s\n' "$req_hash" > "$stamp_file"
+  fi
+
+  if [ "$need_install" = "1" ]; then
+    echo "[localpilot] Installing updated backend dependencies..."
+    if command -v uv >/dev/null 2>&1; then
+      uv pip install --python "$VENV_DIR/bin/python" -r "$req_file"
+    else
+      "$VENV_DIR/bin/pip" install -r "$req_file"
+    fi
+    printf '%s\n' "$req_hash" > "$stamp_file"
+  fi
+}
+
+frontend_needs_rebuild() {
+  local dist_index="$FRONTEND_DIR/dist/index.html"
+  if [ ! -f "$dist_index" ]; then
+    return 0
+  fi
+  if find "$FRONTEND_DIR/src" "$FRONTEND_DIR/public" "$FRONTEND_DIR/index.html" "$FRONTEND_DIR/package.json" "$FRONTEND_DIR/vite.config.ts" \
+       -type f -newer "$dist_index" 2>/dev/null | grep -q .; then
+    return 0
+  fi
+  return 1
+}
+
+ensure_frontend_build() {
+  local force="${1:-0}"
+  local lock_file="$FRONTEND_DIR/package-lock.json"
+  [ -f "$lock_file" ] || lock_file="$FRONTEND_DIR/package.json"
+  local stamp_file="$FRONTEND_DIR/node_modules/.deps.sha256"
+  local lock_hash
+  lock_hash="$(file_sha256 "$lock_file")"
+
+  local need_npm=0
+  if [ ! -d "$FRONTEND_DIR/node_modules" ] || [ "$force" = "1" ]; then
+    need_npm=1
+  elif [ -f "$stamp_file" ]; then
+    local saved_hash
+    saved_hash="$(tr -d '[:space:]' < "$stamp_file" || true)"
+    if [ "$saved_hash" != "$lock_hash" ]; then
+      need_npm=1
+    fi
+  elif [ "$FRONTEND_DIR/package.json" -nt "$FRONTEND_DIR/node_modules" ]; then
+    need_npm=1
+  else
+    printf '%s\n' "$lock_hash" > "$stamp_file"
+  fi
+
+  if [ "$need_npm" = "1" ]; then
+    echo "[localpilot] Installing frontend dependencies..."
+    (cd "$FRONTEND_DIR" && npm install)
+    printf '%s\n' "$lock_hash" > "$stamp_file"
+  fi
+
+  if [ "$force" = "1" ] || frontend_needs_rebuild; then
+    echo "[localpilot] Building frontend (npm run build)..."
+    (cd "$FRONTEND_DIR" && npm run build)
+  else
+    echo "[localpilot] Frontend build (frontend/dist) is up to date."
+  fi
+}
+
+# --- Tailscale Serve helpers (Tailnet-only HTTPS; NEVER uses Funnel) ---
+
+find_tailscale() {
+  if command -v tailscale >/dev/null 2>&1; then
+    command -v tailscale
+    return 0
+  fi
+  if command -v tailscale.exe >/dev/null 2>&1; then
+    command -v tailscale.exe
+    return 0
+  fi
+  if [ -x "/mnt/c/Program Files/Tailscale/tailscale.exe" ]; then
+    printf '%s' "/mnt/c/Program Files/Tailscale/tailscale.exe"
+    return 0
+  fi
+  return 1
+}
+
+tailscale_dns_name() {
+  local ts_bin="$1"
+  local json_out
+  if ! json_out="$("$ts_bin" status --json 2>/dev/null)"; then
+    return 1
+  fi
+  printf '%s' "$json_out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    dns = str((data.get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
+    if dns:
+        print(dns, end="")
+except Exception:
+    pass
+'
+}
+
+tailscale_https_url() {
+  local dns="$1"
+  local https_port="$2"
+  if [ -z "$dns" ]; then
+    return 1
+  fi
+  if [ "$https_port" = "443" ]; then
+    printf 'https://%s/' "$dns"
+  else
+    printf 'https://%s:%s/' "$dns" "$https_port"
+  fi
+}
+
+tailscale_on() {
+  load_runtime_paths
+  local ts_bin
+  if ! ts_bin="$(find_tailscale)"; then
+    echo "[localpilot] WARNING: tailscale CLI not found (install Tailscale on WSL2 or Windows)." >&2
+    return 1
+  fi
+  local target="http://127.0.0.1:${PORT}"
+  echo "[localpilot] Enabling Tailscale Serve (tailnet-only HTTPS) -> $target (https port: $TS_HTTPS_PORT)..."
+  local out
+  if ! out="$("$ts_bin" serve --bg --https="$TS_HTTPS_PORT" "$target" 2>&1)"; then
+    echo "[localpilot] WARNING: tailscale serve failed:" >&2
+    echo "$out" >&2
+    if printf '%s' "$out" | grep -qiE "access denied|operator|permission|sudo"; then
+      echo "[localpilot] Hint: On Linux/WSL2, run once: sudo tailscale set --operator=$USER" >&2
+    fi
+    if printf '%s' "$out" | grep -qiE "not enabled|https|certificate|cert|magicdns"; then
+      echo "[localpilot] Hint: Enable MagicDNS & HTTPS Certificates in the Tailscale Admin Console (DNS tab). Keep Funnel disabled." >&2
+    fi
+    return 1
+  fi
+  local dns=""
+  dns="$(tailscale_dns_name "$ts_bin" || true)"
+  if [ -n "$dns" ]; then
+    echo "[localpilot] Tailscale HTTPS URL: $(tailscale_https_url "$dns" "$TS_HTTPS_PORT")"
+  else
+    [ -n "$out" ] && echo "$out"
+  fi
+  return 0
+}
+
+tailscale_off() {
+  load_runtime_paths
+  local ts_bin
+  if ! ts_bin="$(find_tailscale)"; then
+    echo "[localpilot] WARNING: tailscale CLI not found." >&2
+    return 1
+  fi
+  echo "[localpilot] Disabling Tailscale Serve (https port: $TS_HTTPS_PORT)..."
+  "$ts_bin" serve --https="$TS_HTTPS_PORT" off
+}
+
+tailscale_status() {
+  local ts_bin
+  if ! ts_bin="$(find_tailscale)"; then
+    echo "[localpilot] tailscale CLI not found."
+    return 0
+  fi
+  echo "[localpilot] Tailscale CLI: $ts_bin"
+  local dns=""
+  dns="$(tailscale_dns_name "$ts_bin" || true)"
+  if [ -n "$dns" ]; then
+    echo "[localpilot] MagicDNS: $dns"
+  fi
+  "$ts_bin" serve status || true
+}
+
+# --- LLM probe helpers for interactive setup ---
+
+probe_llm_models() {
+  local base_url="$1"
+  local api_key="${2:-local-dummy-key}"
+  python3 - "$base_url" "$api_key" <<'PY'
+import json, sys, urllib.request
+base = sys.argv[1].rstrip("/")
+key = sys.argv[2] or "local-dummy-key"
+if base.endswith("/chat/completions"):
+    base = base[: -len("/chat/completions")]
+url = f"{base}/models"
+req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+try:
+    with urllib.request.urlopen(req, timeout=3.0) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for item in data.get("data") or []:
+            if isinstance(item, dict) and item.get("id"):
+                print(item["id"])
+except Exception:
+    sys.exit(1)
+PY
+}
+
+probe_url_alive() {
+  local base_url="$1"
+  python3 - "$base_url" <<'PY'
+import sys, urllib.error, urllib.request
+base = sys.argv[1].rstrip("/")
+url = f"{base}/models"
+try:
+    with urllib.request.urlopen(url, timeout=1.5):
+        sys.exit(0)
+except urllib.error.HTTPError:
+    # 401/403 still means an HTTP LLM server is listening on that port
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+prompt_with_default() {
+  local prompt="$1"
+  local default_val="$2"
+  local answer=""
+  if [ -n "$default_val" ]; then
+    read -r -p "$prompt [$default_val]: " answer
+    printf '%s' "${answer:-$default_val}"
+  else
+    read -r -p "$prompt: " answer
+    printf '%s' "$answer"
+  fi
+}
+
+prompt_yes_no() {
+  local prompt="$1"
+  local default_yes="${2:-Y}"
+  local hint="[Y/n]"
+  [ "$default_yes" = "N" ] && hint="[y/N]"
+  local answer=""
+  read -r -p "$prompt $hint: " answer
+  answer="$(printf '%s' "${answer:-$default_yes}" | tr '[:upper:]' '[:lower:]')"
+  case "$answer" in
+    y|yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# --- Subcommands ---
+
+cmd_setup() {
+  local assume_yes=0
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes) assume_yes=1 ;;
+      *) echo "[localpilot] Unknown setup option: $arg" >&2; exit 1 ;;
+    esac
+  done
+
+  echo "[localpilot] Checking prerequisites..."
+  for tool in python3 node npm git; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "[localpilot] ERROR: Required tool '$tool' is not installed." >&2
+      exit 1
+    fi
+  done
+  if ! command -v rg >/dev/null 2>&1; then
+    echo "[localpilot] Note: ripgrep ('rg') is not installed (Python fallback will be used)."
+  fi
+
+  ensure_env_file
+
+  if [ "$assume_yes" = "0" ] && [ -t 0 ]; then
+    echo ""
+    echo "=== LocalPilot Interactive Setup ==="
+    local current_url default_url
+    current_url="$(env_get LLM_BASE_URL "http://127.0.0.1:65276/v1")"
+    default_url="$current_url"
+    if probe_url_alive "http://127.0.0.1:65276/v1"; then
+      echo "Detected server listening at http://127.0.0.1:65276/v1"
+      default_url="http://127.0.0.1:65276/v1"
+    elif probe_url_alive "http://127.0.0.1:8080/v1"; then
+      echo "Detected server listening at http://127.0.0.1:8080/v1"
+      default_url="http://127.0.0.1:8080/v1"
+    fi
+
+    local llm_url llm_key llm_model
+    llm_url="$(prompt_with_default "LLM_BASE_URL" "$default_url")"
+    llm_key="$(prompt_with_default "LLM_API_KEY" "$(env_get LLM_API_KEY "local-dummy-key")")"
+    env_set LLM_BASE_URL "$llm_url"
+    env_set LLM_API_KEY "$llm_key"
+
+    local current_model
+    current_model="$(env_get LLM_MODEL "qwen2.5-coder-32b-instruct")"
+    local models_out=""
+    if models_out="$(probe_llm_models "$llm_url" "$llm_key" 2>/dev/null)" && [ -n "$models_out" ]; then
+      echo "Available models from $llm_url:"
+      local -a model_arr=()
+      local idx=1
+      while IFS= read -r m; do
+        [ -z "$m" ] && continue
+        model_arr+=("$m")
+        echo "  $idx) $m"
+        idx=$((idx + 1))
+      done <<< "$models_out"
+      local pick
+      pick="$(prompt_with_default "Select model number or enter model ID" "$current_model")"
+      if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#model_arr[@]}" ]; then
+        llm_model="${model_arr[$((pick - 1))]}"
+      else
+        llm_model="$pick"
+      fi
+    else
+      llm_model="$(prompt_with_default "LLM_MODEL (server unreachable or returned no models)" "$current_model")"
+    fi
+    env_set LLM_MODEL "$llm_model"
+
+    local default_base proj_base
+    default_base="$(env_get PROJECT_BASE_DIR "$HOME/projects")"
+    proj_base="$(prompt_with_default "PROJECT_BASE_DIR" "$default_base")"
+    proj_base="$(python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$proj_base")"
+    mkdir -p "$proj_base"
+    env_set PROJECT_BASE_DIR "$proj_base"
+    if prompt_yes_no "Restrict project operations to ALLOWED_PROJECT_ROOTS=$proj_base?" "Y"; then
+      env_set ALLOWED_PROJECT_ROOTS "$proj_base"
+    fi
+
+    local lp_port
+    lp_port="$(prompt_with_default "LocalPilot PORT (must differ from LLM port)" "$(env_get PORT "8000")")"
+    env_set PORT "$lp_port"
+
+    local ts_bin=""
+    if ts_bin="$(find_tailscale)"; then
+      local dns=""
+      dns="$(tailscale_dns_name "$ts_bin" || true)"
+      if [ -n "$dns" ]; then
+        echo "Detected Tailscale DNS: $dns"
+      fi
+      if prompt_yes_no "Auto-enable Tailscale Serve (tailnet-only HTTPS, NO Funnel) on start?" "Y"; then
+        env_set TAILSCALE_SERVE "true"
+        [ -n "$dns" ] && env_set TAILSCALE_HOST "$dns"
+      else
+        env_set TAILSCALE_SERVE "false"
+      fi
+    else
+      echo "Note: tailscale CLI not found; skipping Tailscale Serve prompt."
+    fi
+    echo ""
+  fi
+
+  load_runtime_paths
+  ensure_backend_deps 0
+  ensure_frontend_build 0
+
+  if is_true "$TS_SERVE_ENABLED"; then
+    tailscale_on || true
+  fi
+
+  echo ""
+  echo "[localpilot] Setup complete!"
+  echo "  Config: $ENV_FILE"
+  echo "  Start : $REPO_ROOT/localpilot start"
+  echo "  Tip   : Run '$REPO_ROOT/localpilot link' to use 'localpilot' from any directory."
+}
+
+cmd_start() {
+  local fg=0
+  local force_ts=0
+  local force_rebuild=0
+  for arg in "$@"; do
+    case "$arg" in
+      --fg) fg=1 ;;
+      --tailscale) force_ts=1 ;;
+      --rebuild) force_rebuild=1 ;;
+      *) echo "[localpilot] Unknown start option: $arg" >&2; exit 1 ;;
+    esac
+  done
+
+  ensure_env_file
+  ensure_backend_deps 0
+  ensure_frontend_build "$force_rebuild"
+
+  if [ "$force_ts" = "1" ] || is_true "$TS_SERVE_ENABLED"; then
+    tailscale_on || true
+  fi
+
+  mkdir -p "$DATA_DIR_ABS"
+  local uvicorn_bin="$VENV_DIR/bin/uvicorn"
+
+  if [ "$fg" = "1" ]; then
+    export_env_file
+    echo "[localpilot] Starting in foreground on http://${HOST}:${PORT} ..."
+    exec "$uvicorn_bin" app.main:app --app-dir "$BACKEND_DIR" --host "$HOST" --port "$PORT"
+  fi
+
+  if is_running; then
+    local existing_pid
+    existing_pid="$(read_pid)"
+    echo "[localpilot] Already running (PID: $existing_pid, port: $PORT)."
+    echo "  Local URL: http://127.0.0.1:${PORT}/"
+    return 0
+  fi
+
+  # Remove stale PID file if present
+  rm -f "$PID_FILE"
+
+  echo "[localpilot] Starting server in background on ${HOST}:${PORT}..."
+  (
+    export_env_file
+    nohup "$uvicorn_bin" app.main:app --app-dir "$BACKEND_DIR" --host "$HOST" --port "$PORT" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+    echo "$!" > "$PID_FILE"
+  )
+
+  local new_pid
+  new_pid="$(read_pid)"
+
+  # Poll /api/health up to 12 seconds
+  local ready=0
+  local i=0
+  while [ "$i" -lt 48 ]; do
+    if ! kill -0 "$new_pid" 2>/dev/null; then
+      echo "[localpilot] ERROR: Server exited unexpectedly. Recent logs:" >&2
+      tail -n 40 "$LOG_FILE" >&2 || true
+      rm -f "$PID_FILE"
+      exit 1
+    fi
+    if python3 - "$PORT" <<'PY' >/dev/null 2>&1
+import sys, urllib.request
+with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/api/health", timeout=1.0) as r:
+    sys.exit(0 if r.status == 200 else 1)
+PY
+    then
+      ready=1
+      break
+    fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+
+  if [ "$ready" = "1" ]; then
+    echo "[localpilot] Running (PID: $new_pid)"
+  else
+    echo "[localpilot] WARNING: Process started (PID: $new_pid) but /api/health did not respond within 12s." >&2
+  fi
+  echo "  Local URL : http://127.0.0.1:${PORT}/"
+  local ts_host
+  ts_host="$(env_get TAILSCALE_HOST "")"
+  if [ -n "$ts_host" ] && { [ "$force_ts" = "1" ] || is_true "$TS_SERVE_ENABLED"; }; then
+    echo "  Tailscale : $(tailscale_https_url "$ts_host" "$TS_HTTPS_PORT")"
+  fi
+  echo "  Logs      : $LOG_FILE"
+}
+
+cmd_stop() {
+  local ts_off=0
+  for arg in "$@"; do
+    case "$arg" in
+      --tailscale-off) ts_off=1 ;;
+      *) echo "[localpilot] Unknown stop option: $arg" >&2; exit 1 ;;
+    esac
+  done
+
+  if is_running; then
+    local pid
+    pid="$(read_pid)"
+    echo "[localpilot] Stopping LocalPilot (PID: $pid)..."
+    kill "$pid" 2>/dev/null || true
+    local i=0
+    while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.25
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "[localpilot] Force stopping (SIGKILL PID: $pid)..."
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+    echo "[localpilot] Stopped."
+  else
+    rm -f "$PID_FILE"
+    echo "[localpilot] Not running."
+  fi
+
+  if [ "$ts_off" = "1" ]; then
+    tailscale_off || true
+  fi
+}
+
+cmd_restart() {
+  cmd_stop
+  cmd_start "$@"
+}
+
+cmd_update() {
+  local no_restart=0
+  for arg in "$@"; do
+    case "$arg" in
+      --no-restart) no_restart=1 ;;
+      *) echo "[localpilot] Unknown update option: $arg" >&2; exit 1 ;;
+    esac
+  done
+
+  local was_running=0
+  if is_running; then
+    was_running=1
+  fi
+
+  echo "[localpilot] Pulling latest changes..."
+  git -C "$REPO_ROOT" pull --ff-only
+
+  ensure_backend_deps 0
+  ensure_frontend_build 0
+
+  if [ "$was_running" = "1" ] && [ "$no_restart" = "0" ]; then
+    cmd_restart
+  else
+    echo "[localpilot] Update complete."
+  fi
+}
+
+cmd_build() {
+  local force=0
+  for arg in "$@"; do
+    case "$arg" in
+      --force) force=1 ;;
+      *) echo "[localpilot] Unknown build option: $arg" >&2; exit 1 ;;
+    esac
+  done
+  ensure_frontend_build "$force"
+}
+
+cmd_tailscale() {
+  local action="${1:-status}"
+  case "$action" in
+    on) tailscale_on ;;
+    off) tailscale_off ;;
+    status) tailscale_status ;;
+    *) echo "[localpilot] Usage: localpilot tailscale [on|off|status]" >&2; exit 1 ;;
+  esac
+}
+
+cmd_status() {
+  load_runtime_paths
+  if is_running; then
+    local pid
+    pid="$(read_pid)"
+    echo "[localpilot] Status: RUNNING (PID: $pid, port: $PORT)"
+    python3 - "$PORT" <<'PY' || true
+import json, sys, urllib.request
+port = sys.argv[1]
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2.0) as r:
+        h = json.loads(r.read().decode("utf-8", errors="replace"))
+        print(f"  Health : ok={h.get('ok')} projects={h.get('project_count')} base={h.get('project_base_dir')} push={h.get('push_enabled')}")
+        print(f"  LLM    : {h.get('llm_base_url')} ({h.get('llm_model')})")
+except Exception as e:
+    print(f"  Health : unreachable ({e})")
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/models", timeout=3.0) as r:
+        m = json.loads(r.read().decode("utf-8", errors="replace"))
+        ids = [x.get("id") for x in (m.get("models") or [])]
+        print(f"  Models : strata_reachable={m.get('strata_reachable')} count={len(ids)}")
+except Exception:
+    pass
+PY
+  else
+    echo "[localpilot] Status: STOPPED (configured port: $PORT)"
+  fi
+
+  if find_tailscale >/dev/null 2>&1; then
+    echo "---"
+    tailscale_status
+  fi
+}
+
+cmd_logs() {
+  load_runtime_paths
+  if [ ! -f "$LOG_FILE" ]; then
+    echo "[localpilot] No log file found at $LOG_FILE"
+    return 0
+  fi
+  if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--follow" ]; then
+    tail -n 80 -f "$LOG_FILE"
+  else
+    tail -n 80 "$LOG_FILE"
+  fi
+}
+
+cmd_test() {
+  ensure_backend_deps 0
+  (cd "$BACKEND_DIR" && .venv/bin/pytest -v)
+  ensure_frontend_build 0
+  (cd "$FRONTEND_DIR" && npm run build)
+}
+
+cmd_link() {
+  local target_dir="$HOME/.local/bin"
+  local link_path="$target_dir/localpilot"
+  mkdir -p "$target_dir"
+  ln -sf "$REPO_ROOT/localpilot" "$link_path"
+  echo "[localpilot] Linked $link_path -> $REPO_ROOT/localpilot"
+  case ":$PATH:" in
+    *":$target_dir:"*) ;;
+    *)
+      echo "[localpilot] Note: $target_dir is not in PATH. Add this to ~/.bashrc:"
+      echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+      ;;
+  esac
+}
+
+cmd_unlink() {
+  local link_path="$HOME/.local/bin/localpilot"
+  if [ -L "$link_path" ] || [ -e "$link_path" ]; then
+    rm -f "$link_path"
+    echo "[localpilot] Removed $link_path"
+  else
+    echo "[localpilot] Not linked: $link_path"
+  fi
+}
+
+cmd_service() {
+  local action="${1:-status}"
+  local unit_dir="$HOME/.config/systemd/user"
+  local unit_file="$unit_dir/localpilot.service"
+
+  if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user list-units >/dev/null 2>&1; then
+    echo "[localpilot] systemd --user is not available in this environment." >&2
+    echo "[localpilot] On WSL2, add the following to /etc/wsl.conf and run 'wsl --shutdown' in Windows PowerShell:" >&2
+    echo "  [boot]" >&2
+    echo "  systemd=true" >&2
+    exit 1
+  fi
+
+  case "$action" in
+    install)
+      mkdir -p "$unit_dir"
+      cat > "$unit_file" <<EOF
+[Unit]
+Description=LocalPilot self-hosted coding agent
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$REPO_ROOT
+ExecStart=$REPO_ROOT/localpilot run
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now localpilot.service
+      echo "[localpilot] Installed and started systemd user service: localpilot.service"
+      ;;
+    uninstall)
+      systemctl --user disable --now localpilot.service >/dev/null 2>&1 || true
+      rm -f "$unit_file"
+      systemctl --user daemon-reload
+      echo "[localpilot] Removed systemd user service: localpilot.service"
+      ;;
+    status)
+      systemctl --user status localpilot.service --no-pager || true
+      ;;
+    *)
+      echo "[localpilot] Usage: localpilot service [install|uninstall|status]" >&2
+      exit 1
+      ;;
+  esac
+}
+
+cmd_help() {
+  cat <<'EOF'
+LocalPilot Management CLI
+
+Usage: ./localpilot <command> [options]
+
+Commands:
+  setup [--yes]                Interactive setup (.env, LLM probe, PROJECT_BASE_DIR, deps, build, Tailscale Serve)
+  start [--fg] [--tailscale] [--rebuild]
+                               Auto-update deps/build if changed, optionally enable Tailscale Serve, and start server (alias: up)
+  run [--tailscale] [--rebuild]
+                               Run in foreground (alias for: start --fg)
+  stop [--tailscale-off]       Stop background server (optionally disable Tailscale Serve)
+  restart [--tailscale] [--rebuild]
+                               Restart background server
+  update [--no-restart]        git pull --ff-only, update deps, rebuild frontend if changed, and restart if running
+  build [--force]              Build frontend/dist only when sources changed (or always with --force)
+  tailscale [on|off|status]    Manage Tailscale Serve (tailnet-only HTTPS; never uses Funnel)
+  status                       Show server PID/health/models and Tailscale Serve status
+  logs [-f]                    Show server logs (follow with -f)
+  test                         Run backend pytest suite and frontend build
+  link | unlink                Create/remove ~/.local/bin/localpilot symlink
+  service [install|uninstall|status]
+                               Manage systemd --user auto-start service
+  help                         Show this help message
+EOF
+}
+
+cmd="${1:-help}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$cmd" in
+  setup) cmd_setup "$@" ;;
+  start|up) cmd_start "$@" ;;
+  run) cmd_start --fg "$@" ;;
+  stop) cmd_stop "$@" ;;
+  restart) cmd_restart "$@" ;;
+  update) cmd_update "$@" ;;
+  build) cmd_build "$@" ;;
+  tailscale) cmd_tailscale "$@" ;;
+  status) cmd_status "$@" ;;
+  logs) cmd_logs "$@" ;;
+  test) cmd_test "$@" ;;
+  link) cmd_link "$@" ;;
+  unlink) cmd_unlink "$@" ;;
+  service) cmd_service "$@" ;;
+  help|-h|--help) cmd_help ;;
+  *)
+    echo "[localpilot] Unknown command: $cmd" >&2
+    cmd_help >&2
+    exit 1
+    ;;
+esac
