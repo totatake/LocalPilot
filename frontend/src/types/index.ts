@@ -211,6 +211,7 @@ export interface HealthResponse {
   tailscale_host: string;
   preview_scheme: string;
   project_base_dir?: string;
+  project_count?: number;
   stt_available: boolean;
   push_enabled: boolean;
 }

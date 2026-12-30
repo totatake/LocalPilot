@@ -1,4 +1,4 @@
-const CACHE_NAME = "localpilot-v3";
+const CACHE_NAME = "localpilot-v4";
 const APP_SHELL = [
   "/",
   "/index.html",
@@ -58,7 +58,16 @@ self.addEventListener("fetch", (event) => {
           }
           return response;
         })
-        .catch(() => caches.match("/index.html"))
+        .catch(() =>
+          caches.match("/index.html").then(
+            (r) =>
+              r ||
+              new Response("Offline", {
+                status: 503,
+                headers: { "Content-Type": "text/plain" },
+              })
+          )
+        )
     );
     return;
   }

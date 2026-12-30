@@ -540,12 +540,14 @@ export function App() {
     let mounted = true;
     async function init() {
       try {
-        const [health, { sessList }] = await Promise.all([
+        const [health, { projList, sessList }] = await Promise.all([
           api.getHealth(),
           refreshProjectsAndSessions(),
         ]);
         if (!mounted) return;
-        setProjectName(health.project_name);
+        setProjectName(
+          health.project_name || (projList[0]?.name ?? "プロジェクト未登録")
+        );
         setSttAvailable(health.stt_available);
         void refreshPushConfig();
 
@@ -564,11 +566,14 @@ export function App() {
           await hydrateSession(paramSession);
         } else if (sessList.length > 0) {
           await hydrateSession(sessList[0].id);
-        } else {
-          const created = await api.createSession("New Session", "default");
+        } else if (projList.length > 0) {
+          const created = await api.createSession("New Session", projList[0].id);
           if (!mounted) return;
           setSessions([created]);
           await hydrateSession(created.id);
+        } else {
+          void refreshProjectDiscovery();
+          setDrawerOpen(true);
         }
       } catch (err) {
         showToast(`初期化エラー: ${(err as Error).message}`);
@@ -583,6 +588,7 @@ export function App() {
   }, [
     handleOverviewEvent,
     hydrateSession,
+    refreshProjectDiscovery,
     refreshProjectsAndSessions,
     refreshPushConfig,
     showToast,
@@ -724,7 +730,13 @@ export function App() {
         projectId ??
         (activeProjectFilter !== "all" ? activeProjectFilter : undefined) ??
         sessions.find((s) => s.id === activeSessionId)?.project_id ??
-        "default";
+        projects[0]?.id;
+      if (!targetPid) {
+        void refreshProjectDiscovery();
+        setDrawerOpen(true);
+        showToast("先にプロジェクトを作成または登録してください");
+        return;
+      }
       const created = await api.createSession("New Session", targetPid);
       await refreshProjectsAndSessions();
       setActiveTab("chat");
@@ -740,6 +752,7 @@ export function App() {
       const created = await api.createProject(path, name);
       await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
       setActiveProjectFilter(created.id);
+      setProjectName(created.name);
       showToast(`プロジェクトを登録しました: ${created.name}`);
     } catch (err) {
       showToast(`プロジェクト登録エラー: ${(err as Error).message}`);
@@ -759,6 +772,7 @@ export function App() {
       const created = await api.initProject(name, description, initGit);
       await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
       setActiveProjectFilter(created.id);
+      setProjectName(created.name);
       showToast(`新規プロジェクトを作成しました: ${created.name}`);
       if (startSession) {
         const sess = await api.createSession("New Session", created.id);
@@ -780,6 +794,7 @@ export function App() {
       const created = await api.cloneProject(url, name);
       await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
       setActiveProjectFilter(created.id);
+      setProjectName(created.name);
       showToast(`リポジトリをクローンしました: ${created.name}`);
     } catch (err) {
       showToast(`クローンエラー: ${(err as Error).message}`);
@@ -795,7 +810,38 @@ export function App() {
       if (activeProjectFilter === projectId) {
         setActiveProjectFilter("all");
       }
-      await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
+      const [{ projList, sessList }] = await Promise.all([
+        refreshProjectsAndSessions(),
+        refreshProjectDiscovery(),
+      ]);
+      if (projList.length === 0) {
+        streamRef.current?.stop();
+        streamRef.current = null;
+        setActiveSessionId(null);
+        setMessages([]);
+        setStreaming(null);
+        setPendingApproval(null);
+        setPlanMarkdown("");
+        setPlanVersion(0);
+        setDiff(null);
+        setCommands([]);
+        setPreviews([]);
+        setContextSummary("");
+        setContextStats(null);
+        setProjectName("プロジェクト未登録");
+      } else if (
+        activeSessionId &&
+        !sessList.some((s) => s.id === activeSessionId)
+      ) {
+        if (sessList.length > 0) {
+          await hydrateSession(sessList[0].id);
+        } else {
+          streamRef.current?.stop();
+          streamRef.current = null;
+          setActiveSessionId(null);
+          setProjectName(projList[0].name);
+        }
+      }
       showToast("プロジェクト登録を解除しました");
     } catch (err) {
       showToast(`プロジェクト削除エラー: ${(err as Error).message}`);
@@ -808,14 +854,20 @@ export function App() {
     setBusy(true);
     try {
       await api.deleteSession(sessionId);
-      const { sessList } = await refreshProjectsAndSessions();
+      const { projList, sessList } = await refreshProjectsAndSessions();
       if (sessionId === activeSessionId) {
         if (sessList.length > 0) {
           await hydrateSession(sessList[0].id);
-        } else {
-          const created = await api.createSession("New Session", "default");
+        } else if (projList.length > 0) {
+          const created = await api.createSession("New Session", projList[0].id);
           await refreshProjectsAndSessions();
           await hydrateSession(created.id);
+        } else {
+          streamRef.current?.stop();
+          streamRef.current = null;
+          setActiveSessionId(null);
+          setMessages([]);
+          setProjectName("プロジェクト未登録");
         }
       }
       showToast("セッションを削除しました");
@@ -961,6 +1013,7 @@ export function App() {
             activePreviews={activePreviews}
             voiceLang={voiceLang}
             sttAvailable={sttAvailable}
+            hasProjects={projects.length > 0}
             busy={busy}
             onSendMessage={handleSendMessage}
             onDecideApproval={handleDecideApproval}
@@ -968,6 +1021,13 @@ export function App() {
             onCopyUrl={(url) => showToast(`コピーしました: ${url}`)}
             onToast={showToast}
             onOpenPlanTab={() => setActiveTab("plan")}
+            onOpenWorkspaceDrawer={() => {
+              void Promise.all([
+                refreshProjectsAndSessions(),
+                refreshProjectDiscovery(),
+              ]);
+              setDrawerOpen(true);
+            }}
           />
         )}
 

@@ -314,7 +314,7 @@ async def test_server_restart_recovery(make_settings, target_repo: Path) -> None
             assert "# Sample Repo Updated" in (target_repo / "README.md").read_text(encoding="utf-8")
 
 
-async def test_db_migration_from_legacy_phase1_schema(tmp_path: Path) -> None:
+async def test_db_migration_from_legacy_schema(tmp_path: Path) -> None:
     import aiosqlite
 
     db_path = tmp_path / "legacy.db"

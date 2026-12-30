@@ -1,4 +1,4 @@
-"""Tests for Phase 2 features: projects CRUD, preview detection, background servers, checkpoint diff preview, and overview SSE."""
+"""Tests for workspace features: projects CRUD, preview detection, background servers, checkpoint diff preview, and overview SSE."""
 
 from __future__ import annotations
 

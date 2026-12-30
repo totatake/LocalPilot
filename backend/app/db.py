@@ -376,7 +376,7 @@ class Database:
             await self.conn.execute(
                 """
                 INSERT INTO projects (id, name, path, description, is_default, created_at, updated_at)
-                VALUES ('default', ?, ?, 'Default project from TARGET_PROJECT_DIR', 1, ?, ?)
+                VALUES ('default', ?, ?, 'Initial project', 1, ?, ?)
                 """,
                 (name, resolved, now, now),
             )
@@ -385,7 +385,7 @@ class Database:
             id="default",
             name=name,
             path=resolved,
-            description="Default project from TARGET_PROJECT_DIR",
+            description="Initial project",
             is_default=True,
             created_at=now,
             updated_at=now,

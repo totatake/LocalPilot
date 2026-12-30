@@ -26,8 +26,8 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="local-dummy-key")
     llm_model: str = Field(default="qwen2.5-coder-32b-instruct")
 
-    # Single target Git repository managed by LocalPilot
-    target_project_dir: str = Field(default=".")
+    # Optional legacy single target Git repository path
+    target_project_dir: str = Field(default="")
 
     # Server & database settings
     host: str = Field(default="0.0.0.0")
@@ -47,14 +47,14 @@ class Settings(BaseSettings):
     # Optional override for built frontend directory
     frontend_dist_dir: str = Field(default=str(_REPO_ROOT / "frontend" / "dist"))
 
-    # Phase 2: Tailscale live preview & multi-project settings
+    # Live preview & workspace projects
     tailscale_host: str = Field(default="")
     preview_scheme: str = Field(default="http")
     project_base_dir: str = Field(default="")
     allowed_project_roots: str = Field(default="")
     background_startup_wait_sec: float = Field(default=8.0)
 
-    # Phase 3: Model switching, context compression, STT fallback & Web Push
+    # Model switching, context compression, STT fallback & Web Push
     llm_plan_model: str = Field(default="")
     llm_available_models: str = Field(default="")
 
@@ -73,8 +73,14 @@ class Settings(BaseSettings):
     vapid_subject: str = Field(default="mailto:localpilot@localhost")
 
     @property
+    def has_target_project_dir(self) -> bool:
+        return bool(self.target_project_dir.strip())
+
+    @property
     def target_project_path(self) -> Path:
-        return Path(self.target_project_dir).expanduser().resolve()
+        if self.has_target_project_dir:
+            return Path(self.target_project_dir.strip()).expanduser().resolve()
+        return self.project_base_path
 
     @property
     def database_file_path(self) -> Path:
@@ -109,8 +115,10 @@ class Settings(BaseSettings):
             return Path(raw).expanduser().resolve()
         if self.allowed_project_root_paths:
             return self.allowed_project_root_paths[0]
-        target = self.target_project_path
-        return target.parent if target.parent != target else target
+        if self.has_target_project_dir:
+            target = Path(self.target_project_dir.strip()).expanduser().resolve()
+            return target.parent if target.parent != target else target
+        return (Path.home() / "projects").resolve()
 
     @property
     def available_models_list(self) -> list[str]:

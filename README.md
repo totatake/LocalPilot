@@ -1,29 +1,29 @@
 # LocalPilot
 
-自宅PC上のローカルLLM（Strata 等の OpenAI 互換 API 経由で Qwen 等を実行）をバックエンドとし、Android スマートフォンから操作できるセルフホスト型コーディングエージェント（**Phase 1 MVP + Phase 2 + Phase 3 実装済み**）です。
+自宅PC上のローカルLLM（Strata 等の OpenAI 互換 API 経由で Qwen 等を実行）をバックエンドとし、Android スマートフォンから操作できるセルフホスト型コーディングエージェントです。
 
 ## 主な特徴
 
-### Phase 1（MVP）
+### コアエージェント & 安全性
 - **バックグラウンド実行 & 再接続**: エージェントループを HTTP リクエストから分離された `asyncio.Task` として実行し、SQLite（WAL モード）へ全イベントを連番で永続化。統一 SSE（`{ id, type, payload }` / `Last-Event-ID` 対応）により、スマホのスリープ・切断・リロード後も欠損イベントを自動復元できます。
 - **Plan / Execute モード分離**: `IDLE` / `PLANNING` / `WAITING_PLAN_APPROVAL` / `EXECUTING` / `WAITING_TOOL_APPROVAL` / `COMPLETED` / `ERROR` の 7 状態を SQLite で管理。Plan モードでは読み取り専用ツールと `update_plan` のみを許可。
 - **6 つの基本ツール（Tool Calling）**: `list_files` / `grep_search`（`rg` 優先＋Python フォールバック） / `read_file` / `update_plan` / `edit_file`（事前検証・自動チェックポイント付き） / `run_command`（末尾 N 行トリミング＋フルログ保存）。
 - **Shadow Ref 自動チェックポイント**: `refs/local-pilot/checkpoints/<id>` にスナップショットを保存し、`HEAD` ブランチ履歴を汚さず `.gitignore` 対象ファイルを保持したまま安全にロールバック可能。
 - **パストラバーサル防止**: すべてのファイル操作・コマンド作業ディレクトリを各セッションのプロジェクトディレクトリ配下に制限。
 
-### Phase 2（スマホ最適化・PWA・複数プロジェクト・ライブプレビュー）
-- **PWA 対応**: `manifest.webmanifest`・各種アイコン・Service Worker（`/api/*` と SSE は完全バイパス）を備え、Android Chrome の「ホーム画面に追加」でスタンドアロン動作します。
+### モバイル UI・PWA・ワークスペース・プレビュー
+- **PWA 対応 & キーボード最適化**: `manifest.webmanifest`（明示的 `id` 付き）・各種アイコン・Service Worker（`/api/*` と SSE は完全バイパス）を備え、Android Chrome の「ホーム画面に追加 / アプリをインストール」でスタンドアロン動作します。`interactive-widget=resizes-content` + `visualViewport` 追従により、複数行入力中も仮想キーボードと入力欄が重なりません。
 - **シンタックスハイライト付き Diff ビューア**: `highlight.js`（15 言語）による色分け、デュアル行番号ガター、ハンク（`@@ ... @@`）折りたたみ、折り返し切替、チェックポイントごとの **復元前変更プレビュー** に対応。
-- **複数プロジェクト & 並列セッション管理**: ヘッダー左のレイヤーボタン（またはプロジェクトピル）から `WorkspaceDrawer` を開き、プロジェクトディレクトリの追加・切替・削除と、複数セッションの並列稼働状況（`/api/events` グローバル SSE）を確認・切替・停止できます。
+- **複数プロジェクト & 並列セッション管理**: ヘッダー左のレイヤーボタン（`WorkspaceDrawer`）から、`PROJECT_BASE_DIR` 配下への **新規作成**（`git init -b main` + 初回コミット）、既存フォルダの **フォルダ選択**（ワンタップ登録・絶対パス直接指定）、リモートリポジトリの **Git Clone** を行えます。複数セッションの並列稼働状況は `/api/events` グローバル SSE でリアルタイム確認・切替・停止できます。
 - **Tailscale / LAN ライブプレビュー連携**: `run_command` で `background: true` を指定して開発サーバー（Vite / FastAPI / Next.js 等）を起動すると、出力からポートを自動検知して `[Chat]` および `[Terminal]` に「プレビューを開く」「URL コピー」「停止」ボタンを表示します。
 
-### Phase 3（モデル動的切替・コンテキスト自動圧縮・音声入力・Web Push）
+### モデル切替・コンテキスト圧縮・音声入力・Web Push
 - **モデル動的切り替え**: Strata の `/models` 一覧を取得し、ヘッダー右の設定ボタン（`SettingsModal`）からセッション単位で Execute 用（`model_name`）と Plan 用（`plan_model_name`）モデルを切り替えできます。
 - **コンテキスト自動圧縮**: メッセージ数・文字数閾値を超過すると、古い履歴とツール結果を自動要約（失敗時は抽出型フォールバック）して `sessions.context_summary` に保存。設定モーダルからの確認・手動圧縮（「今すぐ圧縮」）にも対応。
 - **音声入力**: チャット入力欄のマイクボタンから Web Speech API（`ja-JP` / `en-US`）で音声入力できます。`STT_BASE_URL` 設定時はローカル Whisper 互換 API プロキシ（`/api/audio/transcribe`）へのフォールバックにも対応。
 - **Web Push 通知**: VAPID 鍵を自動生成・永続化し、バックグラウンド実行中の「計画承認待ち」「ツール承認待ち」「タスク完了」「エラー発生」をスマホへ通知。通知タップで該当セッション・タブを開きます（`tailscale serve` 等の HTTPS 環境必須）。
 
-> ロードマップ詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
+> 機能構成の詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
 
 ---
 
@@ -35,7 +35,7 @@ LocalPilot/
 ├── .gitignore
 ├── README.md
 ├── docs/
-│   └── ROADMAP.md               # Phase 1 / Phase 2 / Phase 3 ロードマップ
+│   └── ROADMAP.md               # 機能構成・今後の拡張アイデア
 ├── backend/
 │   ├── requirements.txt
 │   ├── pytest.ini
@@ -95,38 +95,45 @@ cp .env.example .env
 `.env` を編集し、ご自身の環境に合わせて設定します。
 
 ```env
-LLM_BASE_URL=http://127.0.0.1:8080/v1
+# 接続先 LLM（例: Strata のポートに合わせて変更）
+LLM_BASE_URL=http://127.0.0.1:65276/v1
 LLM_API_KEY=local-dummy-key
 LLM_MODEL=qwen2.5-coder-32b-instruct
-TARGET_PROJECT_DIR=/path/to/your/target-git-repo
 
-# Phase 2 オプション
+# 開発対象プロジェクトをまとめるベースディレクトリ
+PROJECT_BASE_DIR=/home/user/projects
+# ALLOWED_PROJECT_ROOTS=/home/user/projects
+
+# ライブプレビュー（任意）
 # TAILSCALE_HOST=my-pc.tailxxxx.ts.net
 # PREVIEW_SCHEME=http
-# PROJECT_BASE_DIR=/home/user/projects
-# ALLOWED_PROJECT_ROOTS=/home/user/projects
 # BACKGROUND_STARTUP_WAIT_SEC=8
 
-# Phase 3 オプション
+# モデル切替デフォルト（任意）
 # LLM_PLAN_MODEL=
 # LLM_AVAILABLE_MODELS=qwen2.5-coder-32b-instruct,qwen2.5-coder-7b-instruct
+
+# コンテキスト圧縮（任意）
 # CONTEXT_COMPRESS_ENABLED=true
 # CONTEXT_COMPRESS_CHAR_THRESHOLD=24000
 # CONTEXT_COMPRESS_MIN_MESSAGES=12
 # CONTEXT_COMPRESS_KEEP_RECENT=6
+
+# 音声入力 STT プロキシ（任意。未設定時はブラウザ Web Speech API を使用）
 # STT_BASE_URL=
 # STT_API_KEY=local-dummy-key
 # STT_MODEL=whisper-1
+
+# Web Push 通知（任意。VAPID 鍵を空欄にすると DATA_DIR へ自動生成）
 # PUSH_ENABLED=true
 # VAPID_PUBLIC_KEY=
 # VAPID_PRIVATE_KEY=
 # VAPID_SUBJECT=mailto:localpilot@localhost
 ```
 
-> - `TARGET_PROJECT_DIR` は初期プロジェクト（`default`）として自動登録されます。Git 初期化済みディレクトリを指定してください。
-> - `PROJECT_BASE_DIR` はスマホ UI から新規プロジェクト作成・既存フォルダ一覧・`git clone` を行うベースディレクトリです（未設定時は `ALLOWED_PROJECT_ROOTS` の先頭、または `TARGET_PROJECT_DIR` の親ディレクトリを使用します）。
-> - `TAILSCALE_HOST` を空のままにすると、スマホからアクセスしているホスト名（LAN IP や Tailscale IP）を自動利用してプレビュー URL を生成します。
+> - `PROJECT_BASE_DIR` 配下に個別リポジトリを作成・検出・クローンできます（未設定時は `ALLOWED_PROJECT_ROOTS` 先頭、または `~/projects` を使用します）。
 > - `ALLOWED_PROJECT_ROOTS` を指定すると、UI から追加登録・新規作成・clone できるプロジェクトディレクトリをその配下に制限できます。
+> - `TAILSCALE_HOST` を空のままにすると、スマホからアクセスしているホスト名（LAN IP や Tailscale IP）を自動利用してプレビュー URL を生成します。
 > - `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` を空のままにすると、`DATA_DIR`（既定 `./backend/data`）へ EC P-256 鍵ペアを自動生成して再利用します。
 
 ### 2. バックエンドのセットアップ
@@ -176,22 +183,21 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 
 - PC ブラウザ: `http://127.0.0.1:8000`
 - Android スマホ（同一 LAN 内・HTTP）: `http://<PCのローカルIP>:8000`
-- 外出先から接続する場合 / Android で PWA・Web Push・音声入力を使う場合: **Tailscale** の閉域ネットワーク（Tailnet）内で HTTPS 化する **`tailscale serve --bg 8000`** を使用してください（Tailscale 管理画面の DNS 設定で **MagicDNS** と **HTTPS Certificates** を有効にするだけで利用できます）。**Tailscale Funnel はインターネット全体へ公開されてしまうため絶対に有効にしないでください。**
+- 外出先から接続する場合 / Android で PWA インストール・Web Push・音声入力を使う場合: **Tailscale** の閉域ネットワーク（Tailnet）内で HTTPS 化する **`tailscale serve --bg 8000`** を使用してください（Tailscale 管理画面の DNS 設定で **MagicDNS** と **HTTPS Certificates** を有効にするだけで利用できます）。**Tailscale Funnel はインターネット全体へ公開されてしまうため絶対に有効にしないでください。**
 
 ### B. 開発モード（ホットリロード）
 
 ターミナル 1（バックエンド）:
 
 ```bash
-cd backend
-source .venv/bin/activate
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+cd ~/LocalPilot
+backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload
 ```
 
 ターミナル 2（フロントエンド / `/api` をバックエンドへプロキシ）:
 
 ```bash
-cd frontend
+cd ~/LocalPilot/frontend
 npm run dev
 ```
 
@@ -201,23 +207,22 @@ npm run dev
 
 ## 動作確認フロー
 
-1. 起動後、`http://<IP>:8000/api/health` を開き、`ok: true`・`is_git_repo: true`・`project_name` を確認します。
-2. 画面を開き、`[Chat]` タブから例として「README にセットアップ概要を追記して」などを送信します。
-3. 状態バッジが `PLANNING` → `WAITING_PLAN_APPROVAL` に遷移したら、`[Plan / Tasks]` タブで `implementation_plan.md` を確認し、**「計画を承認して実装開始」** をタップします。
-4. `edit_file` や `run_command` が呼ばれると `WAITING_TOOL_APPROVAL` で一時停止し、Diff プレビュー / コマンド承認カードが表示されます。
+1. 起動後、`http://<IP>:8000/api/health` を開き、`ok: true`・`project_base_dir`・`rg_available` を確認します。
+2. 画面を開きます。初回起動時（プロジェクト未登録時）は `WorkspaceDrawer` が自動で開くため、**「新規作成」**（`git init -b main` + 初回コミット）、**「フォルダ選択」**（`PROJECT_BASE_DIR` 配下の既存フォルダ登録）、または **「Git Clone」** でプロジェクトを追加します。
+3. `[Chat]` タブから例として「README にセットアップ概要を追記して」などを送信します。
+4. 状態バッジが `PLANNING` → `WAITING_PLAN_APPROVAL` に遷移したら、`[Plan / Tasks]` タブで `implementation_plan.md` を確認し、**「計画を承認して実装開始」** をタップします。
+5. `edit_file` や `run_command` が呼ばれると `WAITING_TOOL_APPROVAL` で一時停止し、Diff プレビュー / コマンド承認カードが表示されます。
    - **Reject**（差し戻し理由テキスト任意）で LLM に修正を促すことができます。
    - **Approve** で適用前に Git 自動チェックポイントを作成してから実行されます。
-5. `[Diff]` タブで現在の `git diff`（新規未追跡ファイル含む）と **最新チェックポイントへロールバック** ボタンの動作を確認します。
-6. `[Terminal]` タブで `run_command` の実行履歴・フル出力を確認します。`background: true` で開発サーバーを起動した場合は、`[Chat]` と `[Terminal]` に表示されるライブプレビューボタンからアクセス・停止できます。
-7. ヘッダー左のレイヤーボタン（`WorkspaceDrawer`）から複数プロジェクトの追加・切替・並列セッション状況を確認できます。
-   - **「追加」** ボタンからは、`PROJECT_BASE_DIR` 配下への **新規作成**（`git init -b main` + 初回コミット）、既存フォルダの **フォルダ選択**（ワンタップ登録・絶対パス直接指定）、リモートリポジトリの **Git Clone** の 3 通りを選べます。
-8. Android Chrome のメニューから「ホーム画面に追加」（またはヘッダーのインストールアイコン）で PWA として起動できます。
-   - **補足**: ブラウザの仕様上、Service Worker の登録・インストールプロンプトは `http://localhost` または HTTPS 環境で有効です。Tailscale 経由で利用する場合は `tailscale serve` 等で HTTPS 化すると完全な PWA として動作します。
+6. `[Diff]` タブで現在の `git diff`（新規未追跡ファイル含む）と **最新チェックポイントへロールバック** ボタンの動作を確認します。
+7. `[Terminal]` タブで `run_command` の実行履歴・フル出力を確認します。`background: true` で開発サーバーを起動した場合は、`[Chat]` と `[Terminal]` に表示されるライブプレビューボタンからアクセス・停止できます。
+8. Android Chrome での PWA インストールは、`tailscale serve --bg 8000` で発行した **`https://`** URL を開いた上で、メニューから「ホーム画面に追加 / アプリをインストール」（またはヘッダーのインストールアイコン）を実行してください。
+   - **補足**: ブラウザ仕様上、`http://<IP>:8000` や `http://<host>.ts.net:8000` のような平文 HTTP 環境では、Android Chrome に **「このアプリはインストールできません」** と表示され、Service Worker・Web Push・マイク音声入力も制限されます。
 9. 実行中や承認待ちの状態でスマホのブラウザをリロードしても、状態・メッセージ・承認カードが復元されることを確認できます。
 10. ヘッダー右の設定ボタン（`SettingsModal`）から、以下を確認できます。
     - **モデル動的切り替え**: Strata の `/models` から取得したモデル一覧を選び、Execute 用 / Plan 用モデルを切り替えます。
     - **コンテキスト圧縮**: 推定文字数・要約プレビューを確認し、必要に応じて **「今すぐ圧縮」** を実行できます。
-    - **Web Push 通知**: **「通知を有効にする」** → **「テスト通知を送信」** で受信を確認します（Android 実機での利用には `tailscale serve` 等による **HTTPS 化が必須** です）。
+    - **Web Push 通知**: **「通知を有効にする」** → **「テスト通知を送信」** で受信を確認します（HTTPS 必須）。
 11. チャット入力欄のマイクボタンで音声入力（`ja-JP` / `en-US`）を試せます。`STT_BASE_URL` を設定した場合は Whisper 互換 API 経由での文字起こしにも自動フォールバックします。
 
 ---

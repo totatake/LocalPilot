@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 class PathSecurityError(ValueError):
-    """Raised when a path escapes TARGET_PROJECT_DIR or targets forbidden locations."""
+    """Raised when a path escapes the target project directory or targets forbidden locations."""
 
 
 _COMMAND_WARNING_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -91,7 +91,7 @@ def analyze_command_warnings(command: str, target_root: Path) -> list[str]:
         if pattern.search(command):
             warnings.append(label)
 
-    # Flag explicit absolute paths outside TARGET_PROJECT_DIR (excluding benign /dev/null)
+    # Flag explicit absolute paths outside the target project directory (excluding benign /dev/null)
     root_str = str(target_root.resolve(strict=False))
     for match in re.finditer(r"(?:^|[\s'\"=])(/[a-zA-Z0-9._/\-]+)", command):
         abs_token = match.group(1)

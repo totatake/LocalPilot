@@ -1,4 +1,4 @@
-"""Tests for Phase 3 features: dynamic model switching, context compression, Web Push, and STT proxy."""
+"""Tests for dynamic model switching, context compression, Web Push, and STT proxy."""
 
 from __future__ import annotations
 

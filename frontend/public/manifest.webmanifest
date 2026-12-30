@@ -1,6 +1,7 @@
 {
   "name": "LocalPilot",
   "short_name": "LocalPilot",
+  "id": "/",
   "description": "Self-hosted local-LLM coding agent controlled from Android smartphone",
   "start_url": "/",
   "scope": "/",

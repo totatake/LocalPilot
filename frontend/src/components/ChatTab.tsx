@@ -36,6 +36,7 @@ interface ChatTabProps {
   activePreviews: PreviewUrlItem[];
   voiceLang: string;
   sttAvailable: boolean;
+  hasProjects?: boolean;
   busy: boolean;
   onSendMessage: (content: string) => Promise<void>;
   onDecideApproval: (
@@ -47,6 +48,7 @@ interface ChatTabProps {
   onCopyUrl: (url: string) => void;
   onToast: (msg: string) => void;
   onOpenPlanTab: () => void;
+  onOpenWorkspaceDrawer?: () => void;
 }
 
 export function ChatTab({
@@ -59,6 +61,7 @@ export function ChatTab({
   activePreviews,
   voiceLang,
   sttAvailable,
+  hasProjects = true,
   busy,
   onSendMessage,
   onDecideApproval,
@@ -66,9 +69,33 @@ export function ChatTab({
   onCopyUrl,
   onToast,
   onOpenPlanTab,
+  onOpenWorkspaceDrawer,
 }: ChatTabProps) {
   const [input, setInput] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const adjustTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const vpHeight = window.visualViewport?.height ?? window.innerHeight;
+    const maxH = Math.min(160, Math.max(88, Math.floor(vpHeight * 0.34)));
+    el.style.height = `${Math.min(el.scrollHeight, maxH)}px`;
+    el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+  }, []);
+
+  useEffect(() => {
+    adjustTextareaHeight();
+  }, [input, adjustTextareaHeight]);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const onResize = () => adjustTextareaHeight();
+    vv.addEventListener("resize", onResize);
+    return () => vv.removeEventListener("resize", onResize);
+  }, [adjustTextareaHeight]);
 
   const handleTranscript = useCallback((text: string) => {
     setInput((prev) => (prev ? `${prev} ${text}` : text));
@@ -86,10 +113,11 @@ export function ChatTab({
   }, [messages.length, streaming?.content, pendingApproval?.id, activePreviews.length]);
 
   const canSend =
-    state === "IDLE" ||
-    state === "WAITING_PLAN_APPROVAL" ||
-    state === "COMPLETED" ||
-    state === "ERROR";
+    hasProjects &&
+    (state === "IDLE" ||
+      state === "WAITING_PLAN_APPROVAL" ||
+      state === "COMPLETED" ||
+      state === "ERROR");
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -113,7 +141,23 @@ export function ChatTab({
           </details>
         )}
 
-        {messages.length === 0 && !streaming && (
+        {!hasProjects ? (
+          <div className="empty-state">
+            <p className="empty-title">開発対象プロジェクトを追加してください</p>
+            <p className="empty-desc">
+              まだプロジェクトが登録されていません。ベースディレクトリ配下に新規リポジトリを作成するか、既存フォルダ／GitHub リポジトリを追加すると開発を開始できます。
+            </p>
+            {onOpenWorkspaceDrawer && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={onOpenWorkspaceDrawer}
+              >
+                プロジェクトを作成 / 選択
+              </button>
+            )}
+          </div>
+        ) : messages.length === 0 && !streaming ? (
           <div className="empty-state">
             <p className="empty-title">LocalPilot 準備完了</p>
             <p className="empty-desc">
@@ -121,7 +165,7 @@ export function ChatTab({
               まず読み取り専用の Plan モードで調査し、計画書を作成します。
             </p>
           </div>
-        )}
+        ) : null}
 
         {messages.map((msg) => {
           if (msg.role === "user") {
@@ -276,17 +320,26 @@ export function ChatTab({
         </button>
 
         <textarea
+          ref={textareaRef}
           className="composer-input"
           rows={1}
           placeholder={
-            canSend
-              ? state === "WAITING_PLAN_APPROVAL"
-                ? "計画の修正指示を入力..."
-                : "実装したい内容や修正依頼を入力..."
-              : "処理中または承認待ちです..."
+            !hasProjects
+              ? "先にプロジェクトを作成または選択してください..."
+              : canSend
+                ? state === "WAITING_PLAN_APPROVAL"
+                  ? "計画の修正指示を入力..."
+                  : "実装したい内容や修正依頼を入力..."
+                : "処理中または承認待ちです..."
           }
           value={input}
           onChange={(e) => setInput(e.target.value)}
+          onFocus={() => {
+            adjustTextareaHeight();
+            window.setTimeout(() => {
+              endRef.current?.scrollIntoView({ block: "end" });
+            }, 180);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();

@@ -373,7 +373,7 @@ class SessionManager:
         )
         openai_msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
 
-        # Phase 3 context compression hook: inject summary and omit compressed history
+        # Context compression: inject summary and omit compressed history
         if session.context_summary.strip():
             openai_msgs.append(
                 {

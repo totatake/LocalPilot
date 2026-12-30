@@ -323,7 +323,7 @@ class RollbackResponse(BaseModel):
 class HealthResponse(BaseModel):
     ok: bool
     project_name: str
-    target_project_dir: str
+    target_project_dir: str = ""
     target_exists: bool
     is_git_repo: bool
     rg_available: bool
@@ -332,5 +332,6 @@ class HealthResponse(BaseModel):
     tailscale_host: str = ""
     preview_scheme: str = "http"
     project_base_dir: str = ""
+    project_count: int = 0
     stt_available: bool = False
     push_enabled: bool = False

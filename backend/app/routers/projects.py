@@ -60,12 +60,15 @@ async def _enrich_project(
     project: ProjectRecord,
     session_counts: dict[str, int],
     active_counts: dict[str, int],
+    *,
+    protect_default: bool = True,
 ) -> ProjectRecord:
     p = Path(project.path)
     exists = p.exists() and p.is_dir()
     git_ok = await is_git_repo(p) if exists else False
     return project.model_copy(
         update={
+            "is_default": bool(project.is_default and protect_default),
             "exists": exists,
             "is_git_repo": git_ok,
             "total_session_count": session_counts.get(project.id, 0),
@@ -247,7 +250,7 @@ async def _clone_repository(url: str, dest: Path, timeout_sec: float = 120.0) ->
 
 @router.get("", response_model=list[ProjectRecord])
 async def list_projects(request: Request) -> list[ProjectRecord]:
-    _, db, session_manager = _get_deps(request)
+    settings, db, session_manager = _get_deps(request)
     projects = await db.list_projects()
     sessions = await db.list_sessions()
     total_counts: dict[str, int] = {}
@@ -257,7 +260,11 @@ async def list_projects(request: Request) -> list[ProjectRecord]:
         if session_manager.is_running(s.id):
             active_counts[s.project_id] = active_counts.get(s.project_id, 0) + 1
 
-    return [await _enrich_project(p, total_counts, active_counts) for p in projects]
+    protect = settings.has_target_project_dir
+    return [
+        await _enrich_project(p, total_counts, active_counts, protect_default=protect)
+        for p in projects
+    ]
 
 
 @router.get("/discover", response_model=DiscoverProjectsResponse)
@@ -334,7 +341,9 @@ async def create_project(request: Request, body: CreateProjectRequest) -> Projec
         path=str(resolved),
         description=body.description,
     )
-    return await _enrich_project(created, {}, {})
+    return await _enrich_project(
+        created, {}, {}, protect_default=settings.has_target_project_dir
+    )
 
 
 @router.post("/init", response_model=ProjectRecord, status_code=status.HTTP_201_CREATED)
@@ -370,7 +379,9 @@ async def init_project(request: Request, body: InitProjectRequest) -> ProjectRec
         path=str(dest),
         description=description,
     )
-    return await _enrich_project(created, {}, {})
+    return await _enrich_project(
+        created, {}, {}, protect_default=settings.has_target_project_dir
+    )
 
 
 @router.post("/clone", response_model=ProjectRecord, status_code=status.HTTP_201_CREATED)
@@ -405,16 +416,18 @@ async def clone_project(request: Request, body: CloneProjectRequest) -> ProjectR
         path=str(dest),
         description=body.description.strip(),
     )
-    return await _enrich_project(created, {}, {})
+    return await _enrich_project(
+        created, {}, {}, protect_default=settings.has_target_project_dir
+    )
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_project(request: Request, project_id: str) -> None:
-    _, db, session_manager = _get_deps(request)
+    settings, db, session_manager = _get_deps(request)
     project = await db.get_project(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found.")
-    if project.is_default:
+    if project.is_default and settings.has_target_project_dir:
         raise HTTPException(
             status_code=400, detail="Default project cannot be deleted."
         )

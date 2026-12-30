@@ -47,8 +47,16 @@ async def create_session(request: Request, body: CreateSessionRequest | None = N
             raise HTTPException(status_code=404, detail=f"Project not found: {requested_pid}")
     else:
         project = await db.get_default_project()
-        if project is None:
+        if project is None and settings.has_target_project_dir:
             project = await db.ensure_default_project(settings.target_project_path)
+        if project is None:
+            all_projects = await db.list_projects()
+            project = all_projects[0] if all_projects else None
+        if project is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No project is registered yet. Create or register a project first.",
+            )
 
     model_name = (body.model_name if body and body.model_name else settings.llm_model)
     plan_model_name = (

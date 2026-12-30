@@ -166,7 +166,7 @@ export function WorkspaceDrawer({
               </button>
             </div>
 
-            {showAddForm && (
+            {(showAddForm || projects.length === 0) && (
               <div className="add-project-form">
                 <div className="add-mode-tabs" role="tablist">
                   <button
@@ -244,7 +244,9 @@ export function WorkspaceDrawer({
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
-                        onClick={() => setShowAddForm(false)}
+                        onClick={() =>
+                          projects.length === 0 ? onClose() : setShowAddForm(false)
+                        }
                       >
                         キャンセル
                       </button>
@@ -338,7 +340,9 @@ export function WorkspaceDrawer({
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost"
-                            onClick={() => setShowAddForm(false)}
+                            onClick={() =>
+                              projects.length === 0 ? onClose() : setShowAddForm(false)
+                            }
                           >
                             閉じる
                           </button>
@@ -383,7 +387,9 @@ export function WorkspaceDrawer({
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
-                        onClick={() => setShowAddForm(false)}
+                        onClick={() =>
+                          projects.length === 0 ? onClose() : setShowAddForm(false)
+                        }
                       >
                         キャンセル
                       </button>

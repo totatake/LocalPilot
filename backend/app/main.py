@@ -33,7 +33,8 @@ def create_app(
         cfg.data_dir_path.mkdir(parents=True, exist_ok=True)
         db = Database(cfg.database_file_path)
         await db.connect()
-        await db.ensure_default_project(cfg.target_project_path)
+        if cfg.has_target_project_dir:
+            await db.ensure_default_project(cfg.target_project_path)
 
         event_bus = EventBus(db)
         push_service = PushNotificationService(db, cfg, sender=push_sender)
@@ -84,7 +85,7 @@ def create_app(
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-        @app.get("/{full_path:path}", include_in_schema=False)
+        @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
         async def serve_spa(full_path: str) -> FileResponse:
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API endpoint not found.")
@@ -96,13 +97,18 @@ def create_app(
             ):
                 if full_path == "manifest.webmanifest":
                     return FileResponse(
-                        str(candidate), media_type="application/manifest+json"
+                        str(candidate),
+                        media_type="application/manifest+json",
+                        headers={"Cache-Control": "no-cache"},
                     )
                 if full_path == "sw.js":
                     return FileResponse(
                         str(candidate),
                         media_type="application/javascript",
-                        headers={"Cache-Control": "no-cache"},
+                        headers={
+                            "Cache-Control": "no-cache",
+                            "Service-Worker-Allowed": "/",
+                        },
                     )
                 return FileResponse(str(candidate))
             return FileResponse(str(dist_dir / "index.html"))

@@ -57,7 +57,7 @@ class EventBus:
         self._hooks: list[EventHook] = []
 
     def register_hook(self, hook: EventHook) -> None:
-        """Register a post-publish hook (e.g. Phase 3 Web Push notifications)."""
+        """Register a post-publish hook (e.g. Web Push notifications)."""
         if hook not in self._hooks:
             self._hooks.append(hook)
 

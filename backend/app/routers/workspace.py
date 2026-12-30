@@ -58,15 +58,31 @@ def _resolve_session_root(settings: Settings, session: SessionDetail) -> Path:
 
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request) -> HealthResponse:
-    settings, _, _, _, _ = _get_deps(request)
-    target = settings.target_project_path
-    exists = target.exists() and target.is_dir()
-    git_ok = await is_git_repo(target) if exists else False
+    settings, db, _, _, _ = _get_deps(request)
+    projects = await db.list_projects()
+    if settings.has_target_project_dir:
+        target = settings.target_project_path
+        exists = target.exists() and target.is_dir()
+        git_ok = await is_git_repo(target) if exists else False
+        project_name = target.name or str(target)
+        target_str = str(target)
+    elif projects:
+        first = Path(projects[0].path)
+        exists = first.exists() and first.is_dir()
+        git_ok = await is_git_repo(first) if exists else False
+        project_name = projects[0].name or first.name or str(first)
+        target_str = str(first)
+    else:
+        base = settings.project_base_path
+        exists = base.exists() and base.is_dir()
+        git_ok = False
+        project_name = ""
+        target_str = ""
     push_service = getattr(request.app.state, "push_service", None)
     return HealthResponse(
         ok=True,
-        project_name=target.name or str(target),
-        target_project_dir=str(target),
+        project_name=project_name,
+        target_project_dir=target_str,
         target_exists=exists,
         is_git_repo=git_ok,
         rg_available=shutil.which("rg") is not None,
@@ -75,6 +91,7 @@ async def health(request: Request) -> HealthResponse:
         tailscale_host=settings.tailscale_host,
         preview_scheme=settings.preview_scheme,
         project_base_dir=str(settings.project_base_path),
+        project_count=len(projects),
         stt_available=bool(settings.stt_base_url.strip()),
         push_enabled=bool(push_service and push_service.enabled),
     )

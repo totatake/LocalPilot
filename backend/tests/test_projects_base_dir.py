@@ -234,3 +234,83 @@ async def test_clone_project_with_local_bare_repo(
                 json={"url": str(bare), "name": "SampleClone"},
             )
             assert r_dup.status_code == 409
+
+
+async def test_startup_without_target_project_dir_and_legacy_unlock(
+    make_settings, tmp_path: Path
+) -> None:
+    base = tmp_path / "base_only"
+    base.mkdir()
+    settings = make_settings(
+        target_project_dir="",
+        project_base_dir=str(base),
+        allowed_project_roots=str(base),
+    )
+    app = create_app(settings=settings, llm_client=FakeLLMClient([]))
+
+    async with LifespanManager(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 0 projects on initial startup when TARGET_PROJECT_DIR is omitted
+            assert (await client.get("/api/projects")).json() == []
+            health = (await client.get("/api/health")).json()
+            assert health["ok"] is True
+            assert health["project_count"] == 0
+            assert health["project_base_dir"] == str(base.resolve())
+
+            # Creating a session before any project exists returns 400
+            r_no_proj = await client.post("/api/sessions", json={"title": "Wait"})
+            assert r_no_proj.status_code == 400
+
+            # Initialize a project via /init -> session creation binds automatically
+            created = await client.post("/api/projects/init", json={"name": "FirstApp"})
+            assert created.status_code == 201
+            pid = created.json()["id"]
+
+            sess = await client.post("/api/sessions", json={"title": "Auto Bind"})
+            assert sess.status_code == 201
+            assert sess.json()["project_id"] == pid
+
+            # Deleting that project is allowed
+            del_resp = await client.delete(f"/api/projects/{pid}")
+            assert del_resp.status_code == 204
+
+            # Legacy 'default' DB row becomes unlocked when TARGET_PROJECT_DIR is unset
+            legacy_dir = base / "LegacyRepo"
+            legacy_dir.mkdir()
+            await app.state.db.ensure_default_project(legacy_dir)
+
+            listed = (await client.get("/api/projects")).json()
+            assert len(listed) == 1
+            assert listed[0]["id"] == "default"
+            assert listed[0]["is_default"] is False
+
+            del_legacy = await client.delete("/api/projects/default")
+            assert del_legacy.status_code == 204
+
+
+async def test_pwa_manifest_and_sw_headers(make_settings, tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<!doctype html><title>LocalPilot</title>", encoding="utf-8")
+    (dist_dir / "manifest.webmanifest").write_text('{"id":"/","name":"LocalPilot"}', encoding="utf-8")
+    (dist_dir / "sw.js").write_text('const CACHE_NAME = "localpilot-v4";', encoding="utf-8")
+
+    settings = make_settings(
+        target_project_dir="",
+        project_base_dir=str(tmp_path),
+        frontend_dist_dir=str(dist_dir),
+    )
+    app = create_app(settings=settings, llm_client=FakeLLMClient([]))
+
+    async with LifespanManager(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            head_manifest = await client.head("/manifest.webmanifest")
+            assert head_manifest.status_code == 200
+            assert "application/manifest+json" in head_manifest.headers.get("content-type", "")
+            assert head_manifest.headers.get("cache-control") == "no-cache"
+
+            sw_resp = await client.get("/sw.js")
+            assert sw_resp.status_code == 200
+            assert sw_resp.headers.get("cache-control") == "no-cache"
+            assert sw_resp.headers.get("service-worker-allowed") == "/"
+
