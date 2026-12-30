@@ -30,7 +30,7 @@
 ## ディレクトリ構成
 
 ```text
-local-pilot/
+LocalPilot/
 ├── .env.example
 ├── .gitignore
 ├── README.md
@@ -103,6 +103,7 @@ TARGET_PROJECT_DIR=/path/to/your/target-git-repo
 # Phase 2 オプション
 # TAILSCALE_HOST=my-pc.tailxxxx.ts.net
 # PREVIEW_SCHEME=http
+# PROJECT_BASE_DIR=/home/user/projects
 # ALLOWED_PROJECT_ROOTS=/home/user/projects
 # BACKGROUND_STARTUP_WAIT_SEC=8
 
@@ -123,8 +124,9 @@ TARGET_PROJECT_DIR=/path/to/your/target-git-repo
 ```
 
 > - `TARGET_PROJECT_DIR` は初期プロジェクト（`default`）として自動登録されます。Git 初期化済みディレクトリを指定してください。
+> - `PROJECT_BASE_DIR` はスマホ UI から新規プロジェクト作成・既存フォルダ一覧・`git clone` を行うベースディレクトリです（未設定時は `ALLOWED_PROJECT_ROOTS` の先頭、または `TARGET_PROJECT_DIR` の親ディレクトリを使用します）。
 > - `TAILSCALE_HOST` を空のままにすると、スマホからアクセスしているホスト名（LAN IP や Tailscale IP）を自動利用してプレビュー URL を生成します。
-> - `ALLOWED_PROJECT_ROOTS` を指定すると、UI から追加登録できるプロジェクトディレクトリをその配下に制限できます。
+> - `ALLOWED_PROJECT_ROOTS` を指定すると、UI から追加登録・新規作成・clone できるプロジェクトディレクトリをその配下に制限できます。
 > - `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` を空のままにすると、`DATA_DIR`（既定 `./backend/data`）へ EC P-256 鍵ペアを自動生成して再利用します。
 
 ### 2. バックエンドのセットアップ
@@ -203,6 +205,7 @@ npm run dev
 5. `[Diff]` タブで現在の `git diff`（新規未追跡ファイル含む）と **最新チェックポイントへロールバック** ボタンの動作を確認します。
 6. `[Terminal]` タブで `run_command` の実行履歴・フル出力を確認します。`background: true` で開発サーバーを起動した場合は、`[Chat]` と `[Terminal]` に表示されるライブプレビューボタンからアクセス・停止できます。
 7. ヘッダー左のレイヤーボタン（`WorkspaceDrawer`）から複数プロジェクトの追加・切替・並列セッション状況を確認できます。
+   - **「追加」** ボタンからは、`PROJECT_BASE_DIR` 配下への **新規作成**（`git init -b main` + 初回コミット）、既存フォルダの **フォルダ選択**（ワンタップ登録・絶対パス直接指定）、リモートリポジトリの **Git Clone** の 3 通りを選べます。
 8. Android Chrome のメニューから「ホーム画面に追加」（またはヘッダーのインストールアイコン）で PWA として起動できます。
    - **補足**: ブラウザの仕様上、Service Worker の登録・インストールプロンプトは `http://localhost` または HTTPS 環境で有効です。Tailscale 経由で利用する場合は `tailscale serve` 等で HTTPS 化すると完全な PWA として動作します。
 9. 実行中や承認待ちの状態でスマホのブラウザをリロードしても、状態・メッセージ・承認カードが復元されることを確認できます。

@@ -24,6 +24,7 @@
   - チェックポイント履歴に **変更プレビュー**（`GET /api/sessions/{id}/checkpoints/{cp_id}/diff`）と個別ロールバック機能を追加。
 - **複数プロジェクト & 並列セッション管理**:
   - `projects` テーブルと `/api/projects`（一覧・バリデーション付き登録・削除。`ALLOWED_PROJECT_ROOTS` で登録可能ディレクトリを制限可能）。
+  - `PROJECT_BASE_DIR` 配下への新規プロジェクト作成（`POST /api/projects/init`：`git init -b main` + 初回コミット）、既存フォルダ候補スキャン（`GET /api/projects/discover`）、リモートリポジトリの `git clone`（`POST /api/projects/clone`）に対応。
   - プロジェクト単位の `asyncio.Lock`（`SessionManager.get_project_lock`）で並列編集・チェックポイント・ロールバック時の `.git` 競合を防止。
   - `/api/events` グローバル概要 SSE ストリームと `WorkspaceDrawer` により、バックグラウンド並列セッションの状態・承認待ち・稼働中プレビュー数をリアルタイム把握・切替・停止可能。
 - **Tailscale 経由のライブプレビュー連携**:

@@ -19,6 +19,7 @@ import type {
   CommandStatus,
   ContextStatsResponse,
   DiffResponse,
+  DiscoverProjectsResponse,
   MessageRecord,
   ModelsListResponse,
   PreviewUrlItem,
@@ -73,6 +74,8 @@ export function App() {
   const [commandsLoading, setCommandsLoading] = useState(false);
   const [previews, setPreviews] = useState<PreviewUrlItem[]>([]);
 
+  const [projectDiscovery, setProjectDiscovery] =
+    useState<DiscoverProjectsResponse | null>(null);
   const [modelsInfo, setModelsInfo] = useState<ModelsListResponse | null>(null);
   const [contextStats, setContextStats] = useState<ContextStatsResponse | null>(null);
   const [pushConfig, setPushConfig] = useState<PushConfigResponse | null>(null);
@@ -109,6 +112,15 @@ export function App() {
     setSessions(sessList);
     return { projList, sessList };
   }, []);
+
+  const refreshProjectDiscovery = useCallback(async () => {
+    try {
+      const info = await api.discoverProjects();
+      setProjectDiscovery(info);
+    } catch (err) {
+      showToast(`フォルダ一覧取得エラー: ${(err as Error).message}`);
+    }
+  }, [showToast]);
 
   const refreshModels = useCallback(async () => {
     try {
@@ -726,11 +738,51 @@ export function App() {
     setBusy(true);
     try {
       const created = await api.createProject(path, name);
-      await refreshProjectsAndSessions();
+      await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
       setActiveProjectFilter(created.id);
       showToast(`プロジェクトを登録しました: ${created.name}`);
     } catch (err) {
       showToast(`プロジェクト登録エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInitProject = async (
+    name: string,
+    description: string,
+    initGit: boolean,
+    startSession: boolean
+  ) => {
+    setBusy(true);
+    try {
+      const created = await api.initProject(name, description, initGit);
+      await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
+      setActiveProjectFilter(created.id);
+      showToast(`新規プロジェクトを作成しました: ${created.name}`);
+      if (startSession) {
+        const sess = await api.createSession("New Session", created.id);
+        await refreshProjectsAndSessions();
+        setActiveTab("chat");
+        await hydrateSession(sess.id);
+        setDrawerOpen(false);
+      }
+    } catch (err) {
+      showToast(`新規プロジェクト作成エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCloneProject = async (url: string, name?: string) => {
+    setBusy(true);
+    try {
+      const created = await api.cloneProject(url, name);
+      await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
+      setActiveProjectFilter(created.id);
+      showToast(`リポジトリをクローンしました: ${created.name}`);
+    } catch (err) {
+      showToast(`クローンエラー: ${(err as Error).message}`);
     } finally {
       setBusy(false);
     }
@@ -743,7 +795,7 @@ export function App() {
       if (activeProjectFilter === projectId) {
         setActiveProjectFilter("all");
       }
-      await refreshProjectsAndSessions();
+      await Promise.all([refreshProjectsAndSessions(), refreshProjectDiscovery()]);
       showToast("プロジェクト登録を解除しました");
     } catch (err) {
       showToast(`プロジェクト削除エラー: ${(err as Error).message}`);
@@ -871,7 +923,10 @@ export function App() {
         canInstallPwa={installPrompt !== null}
         onInstallPwa={() => void handleInstallPwa()}
         onOpenDrawer={() => {
-          void refreshProjectsAndSessions();
+          void Promise.all([
+            refreshProjectsAndSessions(),
+            refreshProjectDiscovery(),
+          ]);
           setDrawerOpen(true);
         }}
         onOpenSettings={handleOpenSettings}
@@ -965,12 +1020,16 @@ export function App() {
         open={drawerOpen}
         projects={projects}
         sessions={sessions}
+        discovery={projectDiscovery}
         activeProjectId={activeProjectFilter}
         activeSessionId={activeSessionId}
         busy={busy}
         onClose={() => setDrawerOpen(false)}
         onSelectProjectFilter={setActiveProjectFilter}
+        onRefreshDiscovery={refreshProjectDiscovery}
         onAddProject={handleAddProject}
+        onInitProject={handleInitProject}
+        onCloneProject={handleCloneProject}
         onDeleteProject={handleDeleteProject}
         onSelectSession={handleSelectSession}
         onCreateSession={handleCreateSession}

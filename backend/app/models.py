@@ -42,6 +42,20 @@ class CreateProjectRequest(BaseModel):
     description: str = Field(default="", max_length=500)
 
 
+class InitProjectRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    display_name: str | None = Field(default=None, max_length=120)
+    description: str = Field(default="", max_length=500)
+    init_git: bool = Field(default=True)
+
+
+class CloneProjectRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=1024)
+    name: str | None = Field(default=None, max_length=100)
+    display_name: str | None = Field(default=None, max_length=120)
+    description: str = Field(default="", max_length=500)
+
+
 class CreateSessionRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     project_id: str | None = Field(default=None, max_length=120)
@@ -145,6 +159,20 @@ class ProjectRecord(BaseModel):
     total_session_count: int = 0
     created_at: str
     updated_at: str
+
+
+class ProjectCandidate(BaseModel):
+    name: str
+    path: str
+    is_git_repo: bool = False
+    already_registered: bool = False
+
+
+class DiscoverProjectsResponse(BaseModel):
+    base_dir: str
+    exists: bool
+    allowed_roots: list[str] = Field(default_factory=list)
+    candidates: list[ProjectCandidate] = Field(default_factory=list)
 
 
 class PreviewUrlItem(BaseModel):
@@ -303,5 +331,6 @@ class HealthResponse(BaseModel):
     llm_base_url: str
     tailscale_host: str = ""
     preview_scheme: str = "http"
+    project_base_dir: str = ""
     stt_available: bool = False
     push_enabled: bool = False

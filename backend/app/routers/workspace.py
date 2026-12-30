@@ -74,6 +74,7 @@ async def health(request: Request) -> HealthResponse:
         llm_base_url=settings.llm_base_url,
         tailscale_host=settings.tailscale_host,
         preview_scheme=settings.preview_scheme,
+        project_base_dir=str(settings.project_base_path),
         stt_available=bool(settings.stt_base_url.strip()),
         push_enabled=bool(push_service and push_service.enabled),
     )

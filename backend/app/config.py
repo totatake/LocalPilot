@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     # Phase 2: Tailscale live preview & multi-project settings
     tailscale_host: str = Field(default="")
     preview_scheme: str = Field(default="http")
+    project_base_dir: str = Field(default="")
     allowed_project_roots: str = Field(default="")
     background_startup_wait_sec: float = Field(default=8.0)
 
@@ -100,6 +101,16 @@ class Settings(BaseSettings):
             for item in raw.split(",")
             if item.strip()
         ]
+
+    @property
+    def project_base_path(self) -> Path:
+        raw = self.project_base_dir.strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+        if self.allowed_project_root_paths:
+            return self.allowed_project_root_paths[0]
+        target = self.target_project_path
+        return target.parent if target.parent != target else target
 
     @property
     def available_models_list(self) -> list[str]:

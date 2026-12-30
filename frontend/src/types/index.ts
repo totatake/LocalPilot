@@ -34,6 +34,20 @@ export interface ProjectRecord {
   updated_at: string;
 }
 
+export interface ProjectCandidate {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+  already_registered: boolean;
+}
+
+export interface DiscoverProjectsResponse {
+  base_dir: string;
+  exists: boolean;
+  allowed_roots: string[];
+  candidates: ProjectCandidate[];
+}
+
 export interface PreviewUrlItem {
   command_log_id: string;
   port: number;
@@ -196,6 +210,7 @@ export interface HealthResponse {
   llm_base_url: string;
   tailscale_host: string;
   preview_scheme: string;
+  project_base_dir?: string;
   stt_available: boolean;
   push_enabled: boolean;
 }

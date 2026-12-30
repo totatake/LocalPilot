@@ -1,0 +1,236 @@
+"""Tests for base-directory project discovery, init (mkdir + git init), and git clone."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from asgi_lifespan import LifespanManager
+from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
+import pytest
+
+from app.git_checkpoint import create_checkpoint
+from app.main import create_app
+from app.routers import projects as projects_router
+
+from tests.conftest import FakeLLMClient
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True)
+
+
+def test_project_base_path_defaults(make_settings, tmp_path: Path, target_repo: Path) -> None:
+    # 1. Fallback to target_repo.parent when neither project_base_dir nor allowed_project_roots is set
+    s1 = make_settings(project_base_dir="", allowed_project_roots="")
+    assert s1.project_base_path == target_repo.resolve().parent
+
+    # 2. Fallback to first ALLOWED_PROJECT_ROOTS entry
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    root_a.mkdir()
+    root_b.mkdir()
+    s2 = make_settings(project_base_dir="", allowed_project_roots=f"{root_a}, {root_b}")
+    assert s2.project_base_path == root_a.resolve()
+
+    # 3. Explicit PROJECT_BASE_DIR wins
+    explicit = tmp_path / "explicit_base"
+    s3 = make_settings(
+        project_base_dir=str(explicit), allowed_project_roots=f"{root_a}, {root_b}"
+    )
+    assert s3.project_base_path == explicit.resolve()
+
+
+def test_git_url_validation_and_inference() -> None:
+    assert (
+        projects_router._validate_git_url("https://github.com/totatake/LocalPilot.git")
+        == "https://github.com/totatake/LocalPilot.git"
+    )
+    assert (
+        projects_router._validate_git_url("git@github.com:totatake/LocalPilot.git")
+        == "git@github.com:totatake/LocalPilot.git"
+    )
+    assert (
+        projects_router._validate_git_url("ssh://git@github.com/totatake/LocalPilot.git")
+        == "ssh://git@github.com/totatake/LocalPilot.git"
+    )
+
+    assert (
+        projects_router._infer_repo_name_from_url("https://github.com/totatake/LocalPilot.git")
+        == "LocalPilot"
+    )
+    assert (
+        projects_router._infer_repo_name_from_url("git@github.com:totatake/MyApp.git")
+        == "MyApp"
+    )
+    assert (
+        projects_router._infer_repo_name_from_url("https://github.com/totatake/Demo/")
+        == "Demo"
+    )
+
+    for bad_url in [
+        "file:///etc/passwd",
+        "/tmp/local-repo",
+        "--upload-pack=sh",
+        "https://github.com/user/repo with space.git",
+        "",
+    ]:
+        with pytest.raises(HTTPException) as exc_info:
+            projects_router._validate_git_url(bad_url)
+        assert exc_info.value.status_code == 400
+
+
+async def test_discover_projects_under_base_dir(make_settings, tmp_path: Path) -> None:
+    # Non-existent base dir returns exists=False cleanly
+    missing_base = tmp_path / "missing_base"
+    s_missing = make_settings(project_base_dir=str(missing_base))
+    app_missing = create_app(settings=s_missing, llm_client=FakeLLMClient([]))
+    async with LifespanManager(app_missing):
+        async with AsyncClient(transport=ASGITransport(app=app_missing), base_url="http://test") as client:
+            health = (await client.get("/api/health")).json()
+            assert health["project_base_dir"] == str(missing_base.resolve())
+
+            resp = await client.get("/api/projects/discover")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["base_dir"] == str(missing_base.resolve())
+            assert data["exists"] is False
+            assert data["candidates"] == []
+
+    # Populated base dir lists git & non-git folders, hides dotfiles, marks registered
+    base = tmp_path / "projects_base"
+    base.mkdir()
+    git_dir = base / "AlphaApp"
+    git_dir.mkdir()
+    _git(git_dir, "init", "-b", "main")
+    plain_dir = base / "BetaNotes"
+    plain_dir.mkdir()
+    hidden_dir = base / ".hidden_cache"
+    hidden_dir.mkdir()
+    (base / "notes.txt").write_text("not a dir\n", encoding="utf-8")
+
+    s = make_settings(project_base_dir=str(base), allowed_project_roots=str(base))
+    app = create_app(settings=s, llm_client=FakeLLMClient([]))
+    async with LifespanManager(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reg = await client.post("/api/projects", json={"path": str(git_dir)})
+            assert reg.status_code == 201
+
+            data = (await client.get("/api/projects/discover")).json()
+            assert data["exists"] is True
+            assert data["allowed_roots"] == [str(base.resolve())]
+            by_name = {c["name"]: c for c in data["candidates"]}
+            assert set(by_name.keys()) == {"AlphaApp", "BetaNotes"}
+            assert by_name["AlphaApp"]["is_git_repo"] is True
+            assert by_name["AlphaApp"]["already_registered"] is True
+            assert by_name["BetaNotes"]["is_git_repo"] is False
+            assert by_name["BetaNotes"]["already_registered"] is False
+
+
+async def test_init_project_creates_git_repo_and_validates_slug(
+    make_settings, tmp_path: Path
+) -> None:
+    base = tmp_path / "workspace"
+    base.mkdir()
+    allowed = tmp_path / "other_allowed"
+    allowed.mkdir()
+
+    # Enforce ALLOWED_PROJECT_ROOTS when base dir is outside
+    s_denied = make_settings(project_base_dir=str(base), allowed_project_roots=str(allowed))
+    app_denied = create_app(settings=s_denied, llm_client=FakeLLMClient([]))
+    async with LifespanManager(app_denied):
+        async with AsyncClient(transport=ASGITransport(app=app_denied), base_url="http://test") as client:
+            r_denied = await client.post("/api/projects/init", json={"name": "BlockedApp"})
+            assert r_denied.status_code == 403
+
+    # Allowed init creates Git repo with initial commit compatible with shadow checkpoints
+    s = make_settings(project_base_dir=str(base), allowed_project_roots=str(base))
+    app = create_app(settings=s, llm_client=FakeLLMClient([]))
+    async with LifespanManager(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for bad_slug in ["../escape", "sub/dir", ".hidden", "-leading", "has space", ".git"]:
+                r_bad = await client.post("/api/projects/init", json={"name": bad_slug})
+                assert r_bad.status_code == 400, f"Expected 400 for {bad_slug!r}"
+
+            r_ok = await client.post(
+                "/api/projects/init",
+                json={"name": "MyNewApp", "description": "Fresh project", "init_git": True},
+            )
+            assert r_ok.status_code == 201
+            proj = r_ok.json()
+            dest = base / "MyNewApp"
+            assert proj["path"] == str(dest.resolve())
+            assert proj["name"] == "MyNewApp"
+            assert proj["is_git_repo"] is True
+            assert (dest / "README.md").is_file()
+            assert (dest / ".gitignore").is_file()
+            assert "Fresh project" in (dest / "README.md").read_text(encoding="utf-8")
+
+            # Shadow-ref checkpoint works immediately on the newly initialized repo
+            cp = await create_checkpoint(dest, "cp-init-1", "smoke checkpoint")
+            assert cp["git_ref"] == "refs/local-pilot/checkpoints/cp-init-1"
+
+            # Duplicate directory rejected with 409
+            r_dup = await client.post("/api/projects/init", json={"name": "MyNewApp"})
+            assert r_dup.status_code == 409
+
+            # Non-git project creation works too
+            r_nogit = await client.post(
+                "/api/projects/init",
+                json={"name": "ScratchDir", "init_git": False},
+            )
+            assert r_nogit.status_code == 201
+            assert r_nogit.json()["is_git_repo"] is False
+            assert (base / "ScratchDir").is_dir()
+
+
+async def test_clone_project_with_local_bare_repo(
+    make_settings, tmp_path: Path, monkeypatch
+) -> None:
+    base = tmp_path / "clones_base"
+    base.mkdir()
+
+    # Create a real local bare repo to exercise _clone_repository end-to-end
+    src = tmp_path / "src_repo"
+    src.mkdir()
+    _git(src, "init", "-b", "main")
+    _git(src, "config", "user.name", "Tester")
+    _git(src, "config", "user.email", "tester@example.com")
+    (src / "hello.txt").write_text("hello clone\n", encoding="utf-8")
+    _git(src, "add", "hello.txt")
+    _git(src, "commit", "-m", "Initial")
+
+    bare = tmp_path / "SampleClone.git"
+    _git(tmp_path, "clone", "--bare", str(src), str(bare))
+
+    s = make_settings(project_base_dir=str(base), allowed_project_roots=str(base))
+    app = create_app(settings=s, llm_client=FakeLLMClient([]))
+    async with LifespanManager(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # First ensure endpoint rejects file:// when real validator is active
+            r_reject = await client.post(
+                "/api/projects/clone",
+                json={"url": f"file://{bare}", "name": "SampleClone"},
+            )
+            assert r_reject.status_code == 400
+
+            # Bypass only URL scheme filter in this test to verify real git clone flow
+            monkeypatch.setattr(projects_router, "_validate_git_url", lambda raw: raw.strip())
+            r_ok = await client.post(
+                "/api/projects/clone",
+                json={"url": str(bare), "name": "SampleClone"},
+            )
+            assert r_ok.status_code == 201
+            proj = r_ok.json()
+            dest = base / "SampleClone"
+            assert proj["path"] == str(dest.resolve())
+            assert proj["is_git_repo"] is True
+            assert (dest / "hello.txt").read_text(encoding="utf-8") == "hello clone\n"
+
+            # Duplicate clone target rejected with 409
+            r_dup = await client.post(
+                "/api/projects/clone",
+                json={"url": str(bare), "name": "SampleClone"},
+            )
+            assert r_dup.status_code == 409

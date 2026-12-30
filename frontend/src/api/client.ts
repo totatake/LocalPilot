@@ -5,6 +5,7 @@ import type {
   CompressContextResponse,
   ContextStatsResponse,
   DiffResponse,
+  DiscoverProjectsResponse,
   HealthResponse,
   ModelsListResponse,
   PreviewUrlItem,
@@ -48,6 +49,9 @@ export const api = {
 
   listProjects: () => requestJson<ProjectRecord[]>("/api/projects"),
 
+  discoverProjects: () =>
+    requestJson<DiscoverProjectsResponse>("/api/projects/discover"),
+
   createProject: (path: string, name?: string, description?: string) =>
     requestJson<ProjectRecord>("/api/projects", {
       method: "POST",
@@ -55,6 +59,38 @@ export const api = {
         path,
         name: name?.trim() || undefined,
         description: description?.trim() || "",
+      }),
+    }),
+
+  initProject: (
+    name: string,
+    description = "",
+    initGit = true,
+    displayName?: string
+  ) =>
+    requestJson<ProjectRecord>("/api/projects/init", {
+      method: "POST",
+      body: JSON.stringify({
+        name: name.trim(),
+        display_name: displayName?.trim() || undefined,
+        description: description.trim(),
+        init_git: initGit,
+      }),
+    }),
+
+  cloneProject: (
+    url: string,
+    name?: string,
+    description = "",
+    displayName?: string
+  ) =>
+    requestJson<ProjectRecord>("/api/projects/clone", {
+      method: "POST",
+      body: JSON.stringify({
+        url: url.trim(),
+        name: name?.trim() || undefined,
+        display_name: displayName?.trim() || undefined,
+        description: description.trim(),
       }),
     }),
 
