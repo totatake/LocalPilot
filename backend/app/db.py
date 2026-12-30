@@ -33,6 +33,11 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT 'default',
+    project_path TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    plan_model_name TEXT,
+    context_summary TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL,
     plan_markdown TEXT NOT NULL DEFAULT '',
     plan_version INTEGER NOT NULL DEFAULT 0,
@@ -50,13 +55,14 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_calls_json TEXT,
     tool_call_id TEXT,
     tool_name TEXT,
+    is_compressed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    event_type TEXT NOT NULL,
+    type TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -108,10 +114,45 @@ CREATE INDEX IF NOT EXISTS idx_command_logs_session ON command_logs(session_id, 
 """
 
 
+async def _table_columns(conn: aiosqlite.Connection, table: str) -> set[str]:
+    async with conn.execute(f"PRAGMA table_info({table})") as cur:
+        rows = await cur.fetchall()
+    return {str(r["name"]) for r in rows}
+
+
+async def _run_migrations(conn: aiosqlite.Connection) -> None:
+    """Safely upgrade pre-existing Phase 1 SQLite databases in place."""
+    session_cols = await _table_columns(conn, "sessions")
+    session_additions = [
+        ("project_id", "TEXT NOT NULL DEFAULT 'default'"),
+        ("project_path", "TEXT NOT NULL DEFAULT ''"),
+        ("model_name", "TEXT NOT NULL DEFAULT ''"),
+        ("plan_model_name", "TEXT"),
+        ("context_summary", "TEXT NOT NULL DEFAULT ''"),
+    ]
+    for col_name, col_def in session_additions:
+        if col_name not in session_cols:
+            await conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
+
+    msg_cols = await _table_columns(conn, "messages")
+    if "is_compressed" not in msg_cols:
+        await conn.execute(
+            "ALTER TABLE messages ADD COLUMN is_compressed INTEGER NOT NULL DEFAULT 0"
+        )
+
+    event_cols = await _table_columns(conn, "events")
+    if "type" not in event_cols and "event_type" in event_cols:
+        await conn.execute("ALTER TABLE events RENAME COLUMN event_type TO type")
+
+
 def _row_to_session_summary(row: aiosqlite.Row) -> SessionSummary:
     return SessionSummary(
         id=row["id"],
         title=row["title"],
+        project_id=row["project_id"],
+        project_path=row["project_path"],
+        model_name=row["model_name"],
+        plan_model_name=row["plan_model_name"],
         state=SessionState(row["state"]),
         plan_version=row["plan_version"],
         error_message=row["error_message"],
@@ -131,6 +172,7 @@ def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
         tool_calls=tool_calls,
         tool_call_id=row["tool_call_id"],
         tool_name=row["tool_name"],
+        is_compressed=bool(row["is_compressed"]),
         created_at=row["created_at"],
     )
 
@@ -139,7 +181,7 @@ def _row_to_event(row: aiosqlite.Row) -> StoredEvent:
     return StoredEvent(
         id=row["id"],
         session_id=row["session_id"],
-        event_type=row["event_type"],
+        type=row["type"],
         payload=json.loads(row["payload_json"]),
         created_at=row["created_at"],
     )
@@ -206,6 +248,7 @@ class Database:
         await conn.execute("PRAGMA foreign_keys=ON;")
         await conn.execute("PRAGMA busy_timeout=5000;")
         await conn.executescript(SCHEMA_SQL)
+        await _run_migrations(conn)
         await conn.commit()
         self._conn = conn
 
@@ -222,22 +265,49 @@ class Database:
 
     # --- Sessions ---
 
-    async def create_session(self, title: str | None = None) -> SessionSummary:
+    async def create_session(
+        self,
+        title: str | None = None,
+        *,
+        project_id: str = "default",
+        project_path: str = "",
+        model_name: str = "",
+        plan_model_name: str | None = None,
+    ) -> SessionSummary:
         session_id = str(uuid.uuid4())
         now = utc_now_iso()
         clean_title = (title or "").strip() or "New Session"
+        clean_project_id = (project_id or "").strip() or "default"
+        clean_project_path = (project_path or "").strip()
+        clean_model_name = (model_name or "").strip()
+        clean_plan_model = (plan_model_name or "").strip() or None
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO sessions (id, title, state, plan_markdown, plan_version, error_message, created_at, updated_at)
-                VALUES (?, ?, ?, '', 0, NULL, ?, ?)
+                INSERT INTO sessions
+                    (id, title, project_id, project_path, model_name, plan_model_name, context_summary, state, plan_markdown, plan_version, error_message, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, '', ?, '', 0, NULL, ?, ?)
                 """,
-                (session_id, clean_title, SessionState.IDLE.value, now, now),
+                (
+                    session_id,
+                    clean_title,
+                    clean_project_id,
+                    clean_project_path,
+                    clean_model_name,
+                    clean_plan_model,
+                    SessionState.IDLE.value,
+                    now,
+                    now,
+                ),
             )
             await self.conn.commit()
         return SessionSummary(
             id=session_id,
             title=clean_title,
+            project_id=clean_project_id,
+            project_path=clean_project_path,
+            model_name=clean_model_name,
+            plan_model_name=clean_plan_model,
             state=SessionState.IDLE,
             plan_version=0,
             error_message=None,
@@ -265,6 +335,11 @@ class Database:
         return SessionDetail(
             id=row["id"],
             title=row["title"],
+            project_id=row["project_id"],
+            project_path=row["project_path"],
+            model_name=row["model_name"],
+            plan_model_name=row["plan_model_name"],
+            context_summary=row["context_summary"],
             state=SessionState(row["state"]),
             plan_markdown=row["plan_markdown"],
             plan_version=row["plan_version"],
@@ -412,6 +487,29 @@ class Database:
         ) as cur:
             return (await cur.fetchone()) is not None
 
+    async def update_session_context_summary(
+        self,
+        session_id: str,
+        summary: str,
+        compressed_up_to_message_id: int,
+    ) -> None:
+        """Persist a compressed context summary and mark older messages as compressed."""
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE sessions SET context_summary = ?, updated_at = ? WHERE id = ?",
+                (summary, now, session_id),
+            )
+            await self.conn.execute(
+                """
+                UPDATE messages
+                SET is_compressed = 1
+                WHERE session_id = ? AND id <= ?
+                """,
+                (session_id, compressed_up_to_message_id),
+            )
+            await self.conn.commit()
+
     # --- Events ---
 
     async def insert_event(
@@ -422,7 +520,7 @@ class Database:
         async with self._write_lock:
             cur = await self.conn.execute(
                 """
-                INSERT INTO events (session_id, event_type, payload_json, created_at)
+                INSERT INTO events (session_id, type, payload_json, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
                 (session_id, event_type, payload_json, now),
@@ -432,7 +530,7 @@ class Database:
         return StoredEvent(
             id=event_id,
             session_id=session_id,
-            event_type=event_type,
+            type=event_type,
             payload=payload,
             created_at=now,
         )

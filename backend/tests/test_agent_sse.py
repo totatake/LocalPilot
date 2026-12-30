@@ -221,7 +221,7 @@ async def test_full_plan_approve_execute_reject_retry_and_sse_replay(
             assert len(cmds) == 1
             assert "Konnichiwa, World!" in cmds[0]["output"]
 
-            # SSE Last-Event-ID replay test (read directly from EventBus & verify via DB order)
+            # SSE Last-Event-ID replay test (unified {id, type, payload} format, no event: line)
             bus: EventBus = app.state.event_bus
             replayed: list[dict] = []
             gen = bus.subscribe(sid, last_event_id=mid_event_id)
@@ -233,7 +233,9 @@ async def test_full_plan_approve_execute_reject_retry_and_sse_replay(
                 except asyncio.TimeoutError:
                     break
                 if frame.startswith("id: "):
-                    data_line = [ln for ln in frame.splitlines() if ln.startswith("data: ")][0]
+                    frame_lines = frame.splitlines()
+                    assert not any(ln.startswith("event:") for ln in frame_lines)
+                    data_line = [ln for ln in frame_lines if ln.startswith("data: ")][0]
                     replayed.append(json.loads(data_line[6:]))
             await gen.aclose()
 
@@ -242,8 +244,9 @@ async def test_full_plan_approve_execute_reject_retry_and_sse_replay(
             assert all(eid > mid_event_id for eid in ids)
             assert ids == sorted(ids)
             assert len(ids) == len(set(ids))
-            event_types = {ev["event_type"] for ev in replayed}
+            event_types = {ev["type"] for ev in replayed}
             assert {"approval_requested", "approval_resolved", "checkpoint_created", "command_finished"} <= event_types
+            assert all({"id", "type", "payload"} <= set(ev.keys()) for ev in replayed)
 
             # Verify rollback API reverts app.py back to Hello
             rb = await client.post(f"/api/sessions/{sid}/checkpoints/{cps[0]['id']}/rollback")
@@ -309,3 +312,178 @@ async def test_server_restart_recovery(make_settings, target_repo: Path) -> None
             final = await _wait_for_state(client, s_wait.id, "COMPLETED")
             assert final["state"] == "COMPLETED"
             assert "# Sample Repo Updated" in (target_repo / "README.md").read_text(encoding="utf-8")
+
+
+async def test_db_migration_from_legacy_phase1_schema(tmp_path: Path) -> None:
+    import aiosqlite
+
+    db_path = tmp_path / "legacy.db"
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                state TEXT NOT NULL,
+                plan_markdown TEXT NOT NULL DEFAULT '',
+                plan_version INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                reasoning TEXT NOT NULL DEFAULT '',
+                tool_calls_json TEXT,
+                tool_call_id TEXT,
+                tool_name TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO sessions VALUES ('s1', 'Old', 'IDLE', '', 0, NULL, '2026-01-01', '2026-01-01');
+            INSERT INTO messages (session_id, role, content, created_at) VALUES ('s1', 'user', 'hi', '2026-01-01');
+            INSERT INTO events (session_id, event_type, payload_json, created_at) VALUES ('s1', 'state_changed', '{"state":"IDLE"}', '2026-01-01');
+            """
+        )
+        await conn.commit()
+
+    db = Database(db_path)
+    await db.connect()
+    try:
+        s = await db.get_session("s1")
+        assert s is not None
+        assert s.project_id == "default"
+        assert s.project_path == ""
+        assert s.model_name == ""
+        assert s.plan_model_name is None
+        assert s.context_summary == ""
+        assert s.messages[0].is_compressed is False
+
+        events = await db.list_events_after("s1", 0)
+        assert len(events) == 1
+        assert events[0].type == "state_changed"
+        assert events[0].payload == {"state": "IDLE"}
+    finally:
+        await db.close()
+
+
+async def test_event_bus_hook_and_fault_isolation(tmp_path: Path) -> None:
+    db = Database(tmp_path / "hook.db")
+    await db.connect()
+    try:
+        session = await db.create_session("Hook test")
+        bus = EventBus(db)
+        seen: list[str] = []
+
+        def broken_hook(_ev) -> None:
+            raise RuntimeError("Push provider down")
+
+        async def ok_hook(ev) -> None:
+            seen.append(f"{ev.id}:{ev.type}")
+
+        bus.register_hook(broken_hook)
+        bus.register_hook(ok_hook)
+
+        ev = await bus.publish(session.id, "preview_url_detected", {"url": "http://host:5173"})
+        assert seen == [f"{ev.id}:preview_url_detected"]
+    finally:
+        await db.close()
+
+
+async def test_parallel_sessions_per_session_models_and_context_compression(
+    make_settings, target_repo: Path
+) -> None:
+    settings = make_settings()
+    recorded_models: dict[str, list[str | None]] = {}
+    barrier = asyncio.Event()
+    started_count = 0
+
+    class ConcurrentFakeLLM:
+        async def complete(
+            self,
+            messages: list[dict],
+            tools: list[dict],
+            *,
+            model: str | None = None,
+            on_content_delta=None,
+            on_reasoning_delta=None,
+        ) -> LLMResponse:
+            nonlocal started_count
+            # Distinguish sessions by the user prompt text
+            user_text = next((m["content"] for m in messages if m["role"] == "user"), "")
+            key = "s1" if "SESSION_ONE" in user_text else "s2"
+            recorded_models.setdefault(key, []).append(model)
+            started_count += 1
+            if started_count >= 2:
+                barrier.set()
+            await asyncio.wait_for(barrier.wait(), timeout=3.0)
+            return LLMResponse(content=f"Reply for {key}", tool_calls=[])
+
+    app = create_app(settings=settings, llm_client=ConcurrentFakeLLM())
+    async with LifespanManager(app):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            s1 = (
+                await client.post(
+                    "/api/sessions",
+                    json={
+                        "title": "One",
+                        "project_id": "proj-1",
+                        "model_name": "fast-exec-model",
+                        "plan_model_name": "deep-plan-model",
+                    },
+                )
+            ).json()
+            s2 = (
+                await client.post(
+                    "/api/sessions",
+                    json={
+                        "title": "Two",
+                        "model_name": "alt-model",
+                    },
+                )
+            ).json()
+
+            assert s1["project_id"] == "proj-1"
+            assert s1["project_path"] == str(target_repo.resolve())
+            assert s1["model_name"] == "fast-exec-model"
+            assert s1["plan_model_name"] == "deep-plan-model"
+            assert s2["model_name"] == "alt-model"
+
+            # Launch both concurrently — barrier only releases if both run in parallel!
+            r1, r2 = await asyncio.gather(
+                client.post(f"/api/sessions/{s1['id']}/messages", json={"content": "SESSION_ONE"}),
+                client.post(f"/api/sessions/{s2['id']}/messages", json={"content": "SESSION_TWO"}),
+            )
+            assert r1.status_code == 202 and r2.status_code == 202
+
+            await _wait_for_state(client, s1["id"], "IDLE")
+            await _wait_for_state(client, s2["id"], "IDLE")
+
+            # Plan mode uses plan_model_name when set, else model_name
+            assert recorded_models["s1"] == ["deep-plan-model"]
+            assert recorded_models["s2"] == ["alt-model"]
+
+            # Context compression readiness test on SessionManager._build_openai_messages
+            db: Database = app.state.db
+            sm = app.state.session_manager
+            m_old = await db.add_message(s1["id"], role="user", content="OLD_VERBOSE_MSG")
+            await db.add_message(s1["id"], role="user", content="RECENT_MSG")
+            await db.update_session_context_summary(
+                s1["id"], "Summary of earlier work.", m_old.id
+            )
+
+            built = await sm._build_openai_messages(s1["id"], "plan")
+            contents = [str(m.get("content", "")) for m in built]
+            assert any("Summary of earlier work." in c for c in contents)
+            assert not any("OLD_VERBOSE_MSG" in c for c in contents)
+            assert any("RECENT_MSG" in c for c in contents)

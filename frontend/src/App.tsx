@@ -87,7 +87,7 @@ export function App() {
     (sessionId: string, ev: SSEEventEnvelope) => {
       const p = ev.payload;
 
-      switch (ev.event_type) {
+      switch (ev.type) {
         case "state_changed": {
           const next = p.state as SessionState;
           setState(next);
@@ -163,7 +163,7 @@ export function App() {
               tool_calls: null,
               tool_call_id: String(p.tool_call_id ?? ""),
               tool_name: String(p.tool_name ?? "tool"),
-              created_at: ev.created_at,
+              created_at: ev.created_at ?? new Date().toISOString(),
             };
             setMessages((prev) =>
               prev.some((m) => m.id === msgId) ? prev : [...prev, toolMsg]
@@ -205,7 +205,7 @@ export function App() {
               exit_code: null,
               output: "",
               llm_output_tail: "",
-              started_at: ev.created_at,
+              started_at: ev.created_at ?? new Date().toISOString(),
               finished_at: null,
             };
             setCommands((prev) =>
@@ -239,7 +239,7 @@ export function App() {
                         typeof p.exit_code === "number"
                           ? p.exit_code
                           : c.exit_code,
-                      finished_at: ev.created_at,
+                      finished_at: ev.created_at ?? new Date().toISOString(),
                     }
                   : c
               )
@@ -275,6 +275,11 @@ export function App() {
       setStreaming(null);
       const detail: SessionDetail = await api.getSession(sessionId);
       setActiveSessionId(detail.id);
+      if (detail.project_path) {
+        const parts = detail.project_path.replace(/[\\/]+$/, "").split(/[\\/]/);
+        const basename = parts[parts.length - 1];
+        if (basename) setProjectName(basename);
+      }
       setState(detail.state);
       setErrorMessage(detail.error_message);
       setPlanMarkdown(detail.plan_markdown);

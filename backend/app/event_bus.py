@@ -1,39 +1,55 @@
-"""Persistent sequential event bus with SSE replay (Last-Event-ID) and delta batching."""
+"""Persistent sequential event bus with unified SSE frames, replay (Last-Event-ID), hooks, and delta batching."""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import logging
 import time
 from collections import defaultdict
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from app.db import Database
 from app.models import StoredEvent
 
+logger = logging.getLogger(__name__)
+
+EventHook = Callable[[StoredEvent], Awaitable[None] | None]
+
 
 def format_sse_event(event: StoredEvent) -> str:
-    """Format a StoredEvent as an SSE frame."""
+    """Format a StoredEvent as a unified SSE frame without a hardcoded event: line."""
     data = json.dumps(
         {
             "id": event.id,
-            "session_id": event.session_id,
-            "event_type": event.event_type,
+            "type": event.type,
             "payload": event.payload,
+            "session_id": event.session_id,
             "created_at": event.created_at,
         },
         ensure_ascii=False,
     )
-    return f"id: {event.id}\nevent: {event.event_type}\ndata: {data}\n\n"
+    return f"id: {event.id}\ndata: {data}\n\n"
 
 
 class EventBus:
-    """Persists events sequentially to SQLite and fans out live updates to SSE subscribers."""
+    """Persists events sequentially to SQLite, fans out SSE updates, and notifies hooks."""
 
     def __init__(self, db: Database, keepalive_sec: float = 15.0) -> None:
         self.db = db
         self.keepalive_sec = keepalive_sec
         self._subscribers: dict[str, set[asyncio.Queue[StoredEvent]]] = defaultdict(set)
+        self._hooks: list[EventHook] = []
+
+    def register_hook(self, hook: EventHook) -> None:
+        """Register a post-publish hook (e.g. Phase 3 Web Push notifications)."""
+        if hook not in self._hooks:
+            self._hooks.append(hook)
+
+    def unregister_hook(self, hook: EventHook) -> None:
+        if hook in self._hooks:
+            self._hooks.remove(hook)
 
     async def publish(
         self, session_id: str, event_type: str, payload: dict[str, Any]
@@ -50,6 +66,15 @@ class EventBus:
                     queue.put_nowait(event)
                 except (asyncio.QueueEmpty, asyncio.QueueFull):
                     pass
+
+        for hook in list(self._hooks):
+            try:
+                result = hook(event)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception("EventBus hook failed for event %s (%s)", event.id, event.type)
+
         return event
 
     async def subscribe(

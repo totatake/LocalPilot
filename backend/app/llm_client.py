@@ -48,6 +48,7 @@ class LLMClientProtocol(Protocol):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         *,
+        model: str | None = None,
         on_content_delta: DeltaCallback | None = None,
         on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse: ...
@@ -135,6 +136,7 @@ class OpenAICompatibleLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         *,
+        model: str | None = None,
         on_content_delta: DeltaCallback | None = None,
         on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
@@ -143,7 +145,7 @@ class OpenAICompatibleLLMClient:
             "Content-Type": "application/json",
         }
         payload: dict[str, Any] = {
-            "model": self.settings.llm_model,
+            "model": (model or "").strip() or self.settings.llm_model,
             "messages": messages,
             "temperature": self.settings.llm_temperature,
             "stream": self.settings.llm_stream,

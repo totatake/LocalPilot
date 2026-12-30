@@ -23,6 +23,10 @@ export type SSEConnectionStatus = "connected" | "reconnecting" | "disconnected";
 export interface SessionSummary {
   id: string;
   title: string;
+  project_id: string;
+  project_path: string;
+  model_name: string;
+  plan_model_name: string | null;
   state: SessionState;
   plan_version: number;
   error_message: string | null;
@@ -48,6 +52,7 @@ export interface MessageRecord {
   tool_calls: ToolCallItem[] | null;
   tool_call_id: string | null;
   tool_name: string | null;
+  is_compressed?: boolean;
   created_at: string;
 }
 
@@ -105,6 +110,11 @@ export interface CommandLogRecord {
 export interface SessionDetail {
   id: string;
   title: string;
+  project_id: string;
+  project_path: string;
+  model_name: string;
+  plan_model_name: string | null;
+  context_summary: string;
   state: SessionState;
   plan_markdown: string;
   plan_version: number;
@@ -157,8 +167,8 @@ export interface HealthResponse {
 
 export interface SSEEventEnvelope {
   id: number;
-  session_id: string;
-  event_type: string;
+  type: string;
   payload: Record<string, unknown>;
-  created_at: string;
+  session_id?: string;
+  created_at?: string;
 }

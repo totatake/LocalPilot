@@ -38,6 +38,10 @@ class CommandStatus(str, Enum):
 
 class CreateSessionRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
+    project_id: str | None = Field(default=None, max_length=120)
+    project_path: str | None = Field(default=None, max_length=1024)
+    model_name: str | None = Field(default=None, max_length=200)
+    plan_model_name: str | None = Field(default=None, max_length=200)
 
 
 class SendMessageRequest(BaseModel):
@@ -55,6 +59,10 @@ class ApprovalDecisionRequest(BaseModel):
 class SessionSummary(BaseModel):
     id: str
     title: str
+    project_id: str = "default"
+    project_path: str = ""
+    model_name: str = ""
+    plan_model_name: str | None = None
     state: SessionState
     plan_version: int
     error_message: str | None = None
@@ -71,13 +79,14 @@ class MessageRecord(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
     tool_name: str | None = None
+    is_compressed: bool = False
     created_at: str
 
 
 class StoredEvent(BaseModel):
     id: int
     session_id: str
-    event_type: str
+    type: str
     payload: dict[str, Any]
     created_at: str
 
@@ -124,6 +133,11 @@ class CommandLogRecord(BaseModel):
 class SessionDetail(BaseModel):
     id: str
     title: str
+    project_id: str = "default"
+    project_path: str = ""
+    model_name: str = ""
+    plan_model_name: str | None = None
+    context_summary: str = ""
     state: SessionState
     plan_markdown: str
     plan_version: int

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.agent.runner import AgentManager
+from app.agent.session_manager import SessionManager
 from app.config import Settings
 from app.db import Database
 from app.event_bus import EventBus
@@ -33,18 +33,19 @@ def create_app(
 
         event_bus = EventBus(db)
         client = llm_client or OpenAICompatibleLLMClient(cfg)
-        agent_manager = AgentManager(db, event_bus, cfg, client)
+        session_manager = SessionManager(db, event_bus, cfg, client)
 
         app.state.settings = cfg
         app.state.db = db
         app.state.event_bus = event_bus
-        app.state.agent_manager = agent_manager
+        app.state.session_manager = session_manager
+        app.state.agent_manager = session_manager
 
-        await agent_manager.recover_on_startup()
+        await session_manager.recover_on_startup()
         try:
             yield
         finally:
-            await agent_manager.shutdown()
+            await session_manager.shutdown()
             await db.close()
 
     app = FastAPI(title="LocalPilot", version="0.1.0", lifespan=lifespan)

@@ -5,7 +5,8 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
-from app.agent.runner import AgentManager, ConflictError, NotFoundError
+from app.agent.session_manager import ConflictError, NotFoundError, SessionManager
+from app.config import Settings
 from app.db import Database
 from app.event_bus import EventBus
 from app.models import (
@@ -22,19 +23,31 @@ from app.models import (
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
 
-def _get_deps(request: Request) -> tuple[Database, EventBus, AgentManager]:
+def _get_deps(request: Request) -> tuple[Database, EventBus, SessionManager]:
     return (
         request.app.state.db,
         request.app.state.event_bus,
-        request.app.state.agent_manager,
+        request.app.state.session_manager,
     )
 
 
 @router.post("", response_model=SessionSummary, status_code=status.HTTP_201_CREATED)
 async def create_session(request: Request, body: CreateSessionRequest | None = None) -> SessionSummary:
     db, _, _ = _get_deps(request)
+    settings: Settings = request.app.state.settings
     title = body.title if body else None
-    return await db.create_session(title=title)
+    project_id = (body.project_id if body and body.project_id else "default")
+    # Phase 1 safety: keep project_path pinned to the configured TARGET_PROJECT_DIR
+    project_path = str(settings.target_project_path)
+    model_name = (body.model_name if body and body.model_name else settings.llm_model)
+    plan_model_name = body.plan_model_name if body else None
+    return await db.create_session(
+        title=title,
+        project_id=project_id,
+        project_path=project_path,
+        model_name=model_name,
+        plan_model_name=plan_model_name,
+    )
 
 
 @router.get("", response_model=list[SessionSummary])

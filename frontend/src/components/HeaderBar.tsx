@@ -75,11 +75,21 @@ export function HeaderBar({
           aria-label="セッション切り替え"
         >
           {sessions.length === 0 && <option value="">セッションなし</option>}
-          {sessions.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.title}
-            </option>
-          ))}
+          {sessions.map((s) => {
+            const activeMark =
+              s.state === "PLANNING" ||
+              s.state === "EXECUTING" ||
+              s.state === "WAITING_PLAN_APPROVAL" ||
+              s.state === "WAITING_TOOL_APPROVAL"
+                ? "● "
+                : "";
+            return (
+              <option key={s.id} value={s.id}>
+                {activeMark}
+                {s.title}
+              </option>
+            );
+          })}
         </select>
         <button
           type="button"

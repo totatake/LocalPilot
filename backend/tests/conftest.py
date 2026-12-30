@@ -92,10 +92,11 @@ class FakeLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         *,
+        model: str | None = None,
         on_content_delta: DeltaCallback | None = None,
         on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
-        self.calls.append({"messages": messages, "tools": tools})
+        self.calls.append({"messages": messages, "tools": tools, "model": model})
         if not self.turns:
             return LLMResponse(content="Done.", reasoning="", tool_calls=[])
         resp = self.turns.pop(0)

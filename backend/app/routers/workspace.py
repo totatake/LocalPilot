@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import shutil
 import uuid
 
@@ -23,6 +24,7 @@ from app.models import (
     DiffResponse,
     HealthResponse,
     RollbackResponse,
+    SessionDetail,
     SessionState,
 )
 
@@ -35,6 +37,12 @@ def _get_deps(request: Request) -> tuple[Settings, Database, EventBus]:
         request.app.state.db,
         request.app.state.event_bus,
     )
+
+
+def _resolve_session_root(settings: Settings, session: SessionDetail) -> Path:
+    if session.project_path.strip():
+        return Path(session.project_path).expanduser().resolve()
+    return settings.target_project_path
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -58,9 +66,10 @@ async def health(request: Request) -> HealthResponse:
 @router.get("/sessions/{session_id}/diff", response_model=DiffResponse)
 async def get_session_diff(request: Request, session_id: str) -> DiffResponse:
     settings, db, _ = _get_deps(request)
-    if await db.get_session(session_id) is None:
+    session = await db.get_session(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="Session not found.")
-    diff_data = await get_workspace_diff(settings.target_project_path)
+    diff_data = await get_workspace_diff(_resolve_session_root(settings, session))
     checkpoints = await db.list_checkpoints(session_id)
     return DiffResponse(**diff_data, checkpoints=checkpoints)
 
@@ -94,7 +103,7 @@ async def rollback_checkpoint(
     if checkpoint is None or checkpoint.session_id != session_id:
         raise HTTPException(status_code=404, detail="Checkpoint not found.")
 
-    target_root = settings.target_project_path
+    target_root = _resolve_session_root(settings, session)
     try:
         # Save a safety snapshot before rolling back so rollback itself is reversible
         safety_id = str(uuid.uuid4())

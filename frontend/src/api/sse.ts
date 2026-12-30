@@ -1,24 +1,5 @@
 import type { SSEConnectionStatus, SSEEventEnvelope } from "../types";
 
-const KNOWN_EVENTS = [
-  "state_changed",
-  "session_updated",
-  "message_created",
-  "reasoning_delta",
-  "token_delta",
-  "tool_call_started",
-  "tool_call_result",
-  "approval_requested",
-  "approval_resolved",
-  "plan_updated",
-  "command_started",
-  "command_output",
-  "command_finished",
-  "checkpoint_created",
-  "checkpoint_rolled_back",
-  "error",
-];
-
 function storageKey(sessionId: string): string {
   return `localpilot:lastEventId:${sessionId}`;
 }
@@ -50,8 +31,9 @@ export interface SessionEventStreamOptions {
 }
 
 /**
- * Manages an EventSource stream with Last-Event-ID persistence, deduplication,
- * and automatic reconnection when Android Chrome returns from background/offline.
+ * Manages an EventSource stream using the unified `{ id, type, payload }` frame format
+ * via `onmessage` so future event types (preview URLs, push triggers, etc.) work without
+ * updating a hardcoded event allowlist.
  */
 export class SessionEventStream {
   private readonly sessionId: string;
@@ -125,7 +107,7 @@ export class SessionEventStream {
       this.onStatusChange("reconnecting");
     };
 
-    const handler = (rawEvent: MessageEvent<string>) => {
+    es.onmessage = (rawEvent: MessageEvent<string>) => {
       if (this.closed || this.es !== es) return;
       try {
         const parsed = JSON.parse(rawEvent.data) as SSEEventEnvelope;
@@ -139,9 +121,5 @@ export class SessionEventStream {
         // ignore malformed frames
       }
     };
-
-    for (const eventName of KNOWN_EVENTS) {
-      es.addEventListener(eventName, handler as EventListener);
-    }
   }
 }

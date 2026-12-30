@@ -19,7 +19,7 @@
 - **モバイル縦画面向け 4 タブ UI**: 画面上部に `[Chat]` `[Plan / Tasks]` `[Diff]` `[Terminal]` を配置した軽量 Thin Client（React + Vite + TypeScript）。
 - **パストラバーサル防止**: すべてのファイル操作・コマンド作業ディレクトリを `TARGET_PROJECT_DIR` 配下に制限（シンボリックリンク脱出・`.git/` 直接操作を拒否）。
 
-> **Phase 1 スコープ外**: PWA 化（Service Worker 等）、Web Push 通知、複数プロジェクト切り替え、音声入力、モデル動的切り替え UI は Phase 2 以降の予定です。
+> **Phase 1 スコープと将来ロードマップ**: PWA 化（Service Worker / `manifest.json`）、Web Push 通知、複数プロジェクト切り替え UI、Tailscale ライブプレビュー検知、音声入力、モデル動的切り替え UI、コンテキスト自動圧縮は Phase 2 以降の予定です。Phase 1 では作り直しなしで拡張できるよう、SQLite の将来向けカラム（`project_id`, `project_path`, `model_name`, `plan_model_name`, `context_summary`, `is_compressed`）、`SessionManager` による並列セッション構造、統一 SSE フォーマット `{ id, type, payload }`、および `EventBus` フックを備えています。詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
 
 ---
 
@@ -30,29 +30,31 @@ local-pilot/
 ├── .env.example
 ├── .gitignore
 ├── README.md
+├── docs/
+│   └── ROADMAP.md               # Phase 2 / Phase 3 ロードマップと拡張ポイント
 ├── backend/
 │   ├── requirements.txt
 │   ├── pytest.ini
 │   ├── app/
 │   │   ├── main.py              # FastAPI エントリポイント・静的フロントエンド配信
 │   │   ├── config.py            # .env 読み込み
-│   │   ├── db.py                # aiosqlite（WALモード）・スキーマ・CRUD
+│   │   ├── db.py                # aiosqlite（WALモード）・自動マイグレーション・スキーマ・CRUD
 │   │   ├── models.py            # Enum / Pydantic DTO
 │   │   ├── security.py          # パストラバーサル防止・コマンド警告解析
-│   │   ├── event_bus.py         # 連番イベント永続化・SSE配信・バッチ処理
-│   │   ├── llm_client.py        # OpenAI互換ストリーミングクライアント
+│   │   ├── event_bus.py         # 連番イベント永続化・統一SSE配信・フック・バッチ処理
+│   │   ├── llm_client.py        # OpenAI互換ストリーミングクライアント（model切替対応）
 │   │   ├── git_checkpoint.py    # Shadow Ref チェックポイント・diff・ロールバック
 │   │   ├── tools/               # 6つの基本ツール
-│   │   ├── agent/               # プロンプト・ステートマシン・バックグラウンド実行器
+│   │   ├── agent/               # プロンプト・ステートマシン・SessionManager
 │   │   └── routers/             # REST + SSE エンドポイント
 │   └── tests/                   # pytest 自動テスト
 └── frontend/
     ├── package.json
     ├── vite.config.ts
     └── src/
-        ├── api/                 # REST & SSE（Last-Event-ID対応）クライアント
+        ├── api/                 # REST & 統一SSE（onmessage / Last-Event-ID対応）クライアント
         ├── components/          # HeaderBar / TabBar / Chat / Plan / Diff / Terminal / ApprovalCard
-        └── styles/app.css       # モバイル縦画面ダークUI
+        └── styles/app.css       # モバイル縦画面ダークUI（セーフエリア対応）
 ```
 
 ---
