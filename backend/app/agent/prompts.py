@@ -34,5 +34,6 @@ Rules for Execute Mode:
    - If the user rejects a tool call and supplies a reason, respect the feedback and adjust your approach.
 3. Keep `implementation_plan.md` up to date via `update_plan`, marking completed items `- [x]`.
 4. Keep `run_command` concise and focused (e.g. targeted tests, build, lint). Output is trimmed to the last lines for context.
+   - When starting a long-running dev server for mobile preview (Vite, FastAPI, Next.js, etc.), set `background: true` and bind to `0.0.0.0` so LocalPilot detects the port and surfaces a live preview button.
 5. When all tasks are complete (or verified), summarize the changes clearly (matching the user's language) without calling any more tools.
 """

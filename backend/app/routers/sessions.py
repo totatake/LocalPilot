@@ -36,24 +36,49 @@ async def create_session(request: Request, body: CreateSessionRequest | None = N
     db, _, _ = _get_deps(request)
     settings: Settings = request.app.state.settings
     title = body.title if body else None
-    project_id = (body.project_id if body and body.project_id else "default")
-    # Phase 1 safety: keep project_path pinned to the configured TARGET_PROJECT_DIR
-    project_path = str(settings.target_project_path)
+    requested_pid = (body.project_id or "").strip() if body else ""
+
+    if requested_pid and requested_pid != "default":
+        project = await db.get_project(requested_pid)
+        if project is None:
+            raise HTTPException(status_code=404, detail=f"Project not found: {requested_pid}")
+    else:
+        project = await db.get_default_project()
+        if project is None:
+            project = await db.ensure_default_project(settings.target_project_path)
+
     model_name = (body.model_name if body and body.model_name else settings.llm_model)
     plan_model_name = body.plan_model_name if body else None
     return await db.create_session(
         title=title,
-        project_id=project_id,
-        project_path=project_path,
+        project_id=project.id,
+        project_path=project.path,
         model_name=model_name,
         plan_model_name=plan_model_name,
     )
 
 
 @router.get("", response_model=list[SessionSummary])
-async def list_sessions(request: Request) -> list[SessionSummary]:
-    db, _, _ = _get_deps(request)
-    return await db.list_sessions()
+async def list_sessions(
+    request: Request,
+    project_id: str | None = Query(default=None),
+) -> list[SessionSummary]:
+    db, _, session_manager = _get_deps(request)
+    preview_manager = session_manager.preview_manager
+    sessions = await db.list_sessions(project_id=project_id)
+    enriched: list[SessionSummary] = []
+    for s in sessions:
+        pending = await db.get_pending_approval(s.id)
+        enriched.append(
+            s.model_copy(
+                update={
+                    "is_running": session_manager.is_running(s.id),
+                    "has_pending_approval": pending is not None,
+                    "active_preview_count": preview_manager.count_active_for_session(s.id),
+                }
+            )
+        )
+    return enriched
 
 
 @router.get("/{session_id}", response_model=SessionDetail)

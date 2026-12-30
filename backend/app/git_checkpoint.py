@@ -375,3 +375,50 @@ async def rollback_to_checkpoint(target_root: Path, tree_sha: str) -> dict[str, 
                     restored_files += 1
 
     return {"restored_files": restored_files, "removed_files": removed_files}
+
+
+async def get_checkpoint_rollback_diff(target_root: Path, tree_sha: str) -> dict[str, Any]:
+    """Compute unified diff showing what rolling back from current working tree to tree_sha changes."""
+    if not await is_git_repo(target_root):
+        return {
+            "is_git_repo": False,
+            "has_head": False,
+            "total_files": 0,
+            "total_additions": 0,
+            "total_deletions": 0,
+            "files": [],
+            "raw_diff": "",
+            "error": "Target directory is not a Git repository.",
+        }
+
+    root = target_root.resolve()
+    git_dir = await _git_dir_path(root)
+    real_index = git_dir / "index"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="local-pilot-cpdiff-"))
+    tmp_index = tmp_dir / "index"
+    try:
+        if real_index.exists() and real_index.stat().st_size > 0:
+            shutil.copy2(real_index, tmp_index)
+
+        git_env = {"GIT_INDEX_FILE": str(tmp_index)}
+        await _run_git(root, "add", "-A", extra_env=git_env)
+        _, current_tree_out, _ = await _run_git(root, "write-tree", extra_env=git_env)
+        current_tree_sha = current_tree_out.decode("utf-8").strip()
+
+        _, diff_out, _ = await _run_git(
+            root, "diff", "--no-color", current_tree_sha, tree_sha, check=False
+        )
+        raw_diff = diff_out.decode("utf-8", errors="replace")
+        files = _parse_unified_diff(raw_diff)
+        return {
+            "is_git_repo": True,
+            "has_head": await has_head_commit(root),
+            "total_files": len(files),
+            "total_additions": sum(f["additions"] for f in files),
+            "total_deletions": sum(f["deletions"] for f in files),
+            "files": files,
+            "raw_diff": raw_diff,
+            "error": None,
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

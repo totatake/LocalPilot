@@ -4,6 +4,8 @@ import type {
   CommandLogRecord,
   DiffResponse,
   HealthResponse,
+  PreviewUrlItem,
+  ProjectRecord,
   RollbackResponse,
   SessionDetail,
   SessionSummary,
@@ -38,12 +40,35 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth: () => requestJson<HealthResponse>("/api/health"),
 
-  listSessions: () => requestJson<SessionSummary[]>("/api/sessions"),
+  listProjects: () => requestJson<ProjectRecord[]>("/api/projects"),
 
-  createSession: (title?: string) =>
+  createProject: (path: string, name?: string, description?: string) =>
+    requestJson<ProjectRecord>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({
+        path,
+        name: name?.trim() || undefined,
+        description: description?.trim() || "",
+      }),
+    }),
+
+  deleteProject: (projectId: string) =>
+    requestJson<void>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: "DELETE",
+    }),
+
+  listSessions: (projectId?: string) => {
+    const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return requestJson<SessionSummary[]>(`/api/sessions${query}`);
+  },
+
+  createSession: (title?: string, projectId?: string) =>
     requestJson<SessionSummary>("/api/sessions", {
       method: "POST",
-      body: JSON.stringify(title ? { title } : {}),
+      body: JSON.stringify({
+        ...(title ? { title } : {}),
+        ...(projectId ? { project_id: projectId } : {}),
+      }),
     }),
 
   getSession: (sessionId: string) =>
@@ -100,6 +125,11 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`
     ),
 
+  getCheckpointDiff: (sessionId: string, checkpointId: string) =>
+    requestJson<DiffResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/diff`
+    ),
+
   rollbackCheckpoint: (sessionId: string, checkpointId: string) =>
     requestJson<RollbackResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/rollback`,
@@ -109,5 +139,16 @@ export const api = {
   listCommands: (sessionId: string) =>
     requestJson<CommandLogRecord[]>(
       `/api/sessions/${encodeURIComponent(sessionId)}/commands`
+    ),
+
+  stopCommand: (sessionId: string, commandLogId: string) =>
+    requestJson<{ stopped: boolean; command_log_id: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(commandLogId)}/stop`,
+      { method: "POST" }
+    ),
+
+  listPreviews: (sessionId: string) =>
+    requestJson<PreviewUrlItem[]>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/previews`
     ),
 };

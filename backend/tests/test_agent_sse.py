@@ -349,9 +349,23 @@ async def test_db_migration_from_legacy_phase1_schema(tmp_path: Path) -> None:
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE command_logs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                approval_id TEXT,
+                command TEXT NOT NULL,
+                workdir TEXT NOT NULL,
+                status TEXT NOT NULL,
+                exit_code INTEGER,
+                output TEXT NOT NULL DEFAULT '',
+                llm_output_tail TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
             INSERT INTO sessions VALUES ('s1', 'Old', 'IDLE', '', 0, NULL, '2026-01-01', '2026-01-01');
             INSERT INTO messages (session_id, role, content, created_at) VALUES ('s1', 'user', 'hi', '2026-01-01');
             INSERT INTO events (session_id, event_type, payload_json, created_at) VALUES ('s1', 'state_changed', '{"state":"IDLE"}', '2026-01-01');
+            INSERT INTO command_logs (id, session_id, command, workdir, status, started_at) VALUES ('c1', 's1', 'echo ok', '.', 'COMPLETED', '2026-01-01');
             """
         )
         await conn.commit()
@@ -372,6 +386,14 @@ async def test_db_migration_from_legacy_phase1_schema(tmp_path: Path) -> None:
         assert len(events) == 1
         assert events[0].type == "state_changed"
         assert events[0].payload == {"state": "IDLE"}
+
+        cmd = await db.get_command_log("c1")
+        assert cmd is not None
+        assert cmd.is_background is False
+        assert cmd.preview_urls == []
+
+        projects = await db.list_projects()
+        assert projects == []
     finally:
         await db.close()
 
@@ -400,8 +422,15 @@ async def test_event_bus_hook_and_fault_isolation(tmp_path: Path) -> None:
 
 
 async def test_parallel_sessions_per_session_models_and_context_compression(
-    make_settings, target_repo: Path
+    make_settings, target_repo: Path, tmp_path: Path
 ) -> None:
+    import subprocess
+
+    second_repo = tmp_path / "second_repo"
+    second_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(second_repo), check=True, capture_output=True)
+    (second_repo / "other.py").write_text("X = 1\n", encoding="utf-8")
+
     settings = make_settings()
     recorded_models: dict[str, list[str | None]] = {}
     barrier = asyncio.Event()
@@ -418,7 +447,6 @@ async def test_parallel_sessions_per_session_models_and_context_compression(
             on_reasoning_delta=None,
         ) -> LLMResponse:
             nonlocal started_count
-            # Distinguish sessions by the user prompt text
             user_text = next((m["content"] for m in messages if m["role"] == "user"), "")
             key = "s1" if "SESSION_ONE" in user_text else "s2"
             recorded_models.setdefault(key, []).append(model)
@@ -432,12 +460,19 @@ async def test_parallel_sessions_per_session_models_and_context_compression(
     async with LifespanManager(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
+            proj2 = (
+                await client.post(
+                    "/api/projects",
+                    json={"path": str(second_repo), "name": "Second"},
+                )
+            ).json()
+
             s1 = (
                 await client.post(
                     "/api/sessions",
                     json={
                         "title": "One",
-                        "project_id": "proj-1",
+                        "project_id": "default",
                         "model_name": "fast-exec-model",
                         "plan_model_name": "deep-plan-model",
                     },
@@ -448,15 +483,18 @@ async def test_parallel_sessions_per_session_models_and_context_compression(
                     "/api/sessions",
                     json={
                         "title": "Two",
+                        "project_id": proj2["id"],
                         "model_name": "alt-model",
                     },
                 )
             ).json()
 
-            assert s1["project_id"] == "proj-1"
+            assert s1["project_id"] == "default"
             assert s1["project_path"] == str(target_repo.resolve())
             assert s1["model_name"] == "fast-exec-model"
             assert s1["plan_model_name"] == "deep-plan-model"
+            assert s2["project_id"] == proj2["id"]
+            assert s2["project_path"] == str(second_repo.resolve())
             assert s2["model_name"] == "alt-model"
 
             # Launch both concurrently — barrier only releases if both run in parallel!

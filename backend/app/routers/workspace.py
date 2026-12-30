@@ -1,19 +1,22 @@
-"""Workspace inspection, diff, checkpoints, rollback, command logs, and health endpoints."""
+"""Workspace inspection, overview SSE, diff, checkpoint preview/rollback, previews, command stop, and health endpoints."""
 
 from __future__ import annotations
 
-from pathlib import Path
 import shutil
 import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
+from app.agent.session_manager import SessionManager
 from app.config import Settings
 from app.db import Database
 from app.event_bus import EventBus
 from app.git_checkpoint import (
     GitCheckpointError,
     create_checkpoint,
+    get_checkpoint_rollback_diff,
     get_workspace_diff,
     is_git_repo,
     rollback_to_checkpoint,
@@ -23,19 +26,25 @@ from app.models import (
     CommandLogRecord,
     DiffResponse,
     HealthResponse,
+    PreviewUrlItem,
     RollbackResponse,
     SessionDetail,
     SessionState,
 )
+from app.preview_detector import PreviewProcessManager
 
 router = APIRouter(prefix="/api", tags=["workspace"])
 
 
-def _get_deps(request: Request) -> tuple[Settings, Database, EventBus]:
+def _get_deps(
+    request: Request,
+) -> tuple[Settings, Database, EventBus, SessionManager, PreviewProcessManager]:
     return (
         request.app.state.settings,
         request.app.state.db,
         request.app.state.event_bus,
+        request.app.state.session_manager,
+        request.app.state.preview_manager,
     )
 
 
@@ -47,7 +56,7 @@ def _resolve_session_root(settings: Settings, session: SessionDetail) -> Path:
 
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request) -> HealthResponse:
-    settings, _, _ = _get_deps(request)
+    settings, _, _, _, _ = _get_deps(request)
     target = settings.target_project_path
     exists = target.exists() and target.is_dir()
     git_ok = await is_git_repo(target) if exists else False
@@ -60,12 +69,36 @@ async def health(request: Request) -> HealthResponse:
         rg_available=shutil.which("rg") is not None,
         llm_model=settings.llm_model,
         llm_base_url=settings.llm_base_url,
+        tailscale_host=settings.tailscale_host,
+        preview_scheme=settings.preview_scheme,
+    )
+
+
+@router.get("/events")
+async def stream_overview_events(request: Request) -> StreamingResponse:
+    """Global unified SSE stream for parallel session state, approval, and preview updates."""
+    _, _, event_bus, _, _ = _get_deps(request)
+
+    async def event_generator():
+        async for frame in event_bus.subscribe_overview():
+            if await request.is_disconnected():
+                break
+            yield frame
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
 @router.get("/sessions/{session_id}/diff", response_model=DiffResponse)
 async def get_session_diff(request: Request, session_id: str) -> DiffResponse:
-    settings, db, _ = _get_deps(request)
+    settings, db, _, _, _ = _get_deps(request)
     session = await db.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -76,10 +109,32 @@ async def get_session_diff(request: Request, session_id: str) -> DiffResponse:
 
 @router.get("/sessions/{session_id}/checkpoints", response_model=list[CheckpointRecord])
 async def list_checkpoints(request: Request, session_id: str) -> list[CheckpointRecord]:
-    _, db, _ = _get_deps(request)
+    _, db, _, _, _ = _get_deps(request)
     if await db.get_session(session_id) is None:
         raise HTTPException(status_code=404, detail="Session not found.")
     return await db.list_checkpoints(session_id)
+
+
+@router.get(
+    "/sessions/{session_id}/checkpoints/{checkpoint_id}/diff",
+    response_model=DiffResponse,
+)
+async def get_checkpoint_diff(
+    request: Request, session_id: str, checkpoint_id: str
+) -> DiffResponse:
+    settings, db, _, _, _ = _get_deps(request)
+    session = await db.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    checkpoint = await db.get_checkpoint(checkpoint_id)
+    if checkpoint is None or checkpoint.session_id != session_id:
+        raise HTTPException(status_code=404, detail="Checkpoint not found.")
+
+    diff_data = await get_checkpoint_rollback_diff(
+        _resolve_session_root(settings, session), checkpoint.tree_sha
+    )
+    checkpoints = await db.list_checkpoints(session_id)
+    return DiffResponse(**diff_data, checkpoints=checkpoints)
 
 
 @router.post(
@@ -89,7 +144,7 @@ async def list_checkpoints(request: Request, session_id: str) -> list[Checkpoint
 async def rollback_checkpoint(
     request: Request, session_id: str, checkpoint_id: str
 ) -> RollbackResponse:
-    settings, db, event_bus = _get_deps(request)
+    settings, db, event_bus, session_manager, _ = _get_deps(request)
     session = await db.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -104,23 +159,23 @@ async def rollback_checkpoint(
         raise HTTPException(status_code=404, detail="Checkpoint not found.")
 
     target_root = _resolve_session_root(settings, session)
-    try:
-        # Save a safety snapshot before rolling back so rollback itself is reversible
-        safety_id = str(uuid.uuid4())
-        safety_reason = f"Safety snapshot before rollback to {checkpoint_id[:8]}"
-        safety_info = await create_checkpoint(target_root, safety_id, safety_reason)
-        safety_cp = await db.create_checkpoint(
-            session_id=session_id,
-            approval_id=None,
-            git_ref=safety_info["git_ref"],
-            commit_sha=safety_info["commit_sha"],
-            tree_sha=safety_info["tree_sha"],
-            reason=safety_reason,
-            checkpoint_id=safety_id,
-        )
-        result = await rollback_to_checkpoint(target_root, checkpoint.tree_sha)
-    except GitCheckpointError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    async with session_manager.get_project_lock(target_root):
+        try:
+            safety_id = str(uuid.uuid4())
+            safety_reason = f"Safety snapshot before rollback to {checkpoint_id[:8]}"
+            safety_info = await create_checkpoint(target_root, safety_id, safety_reason)
+            safety_cp = await db.create_checkpoint(
+                session_id=session_id,
+                approval_id=None,
+                git_ref=safety_info["git_ref"],
+                commit_sha=safety_info["commit_sha"],
+                tree_sha=safety_info["tree_sha"],
+                reason=safety_reason,
+                checkpoint_id=safety_id,
+            )
+            result = await rollback_to_checkpoint(target_root, checkpoint.tree_sha)
+        except GitCheckpointError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     await event_bus.publish(
         session_id,
@@ -146,7 +201,55 @@ async def rollback_checkpoint(
 
 @router.get("/sessions/{session_id}/commands", response_model=list[CommandLogRecord])
 async def list_commands(request: Request, session_id: str) -> list[CommandLogRecord]:
-    _, db, _ = _get_deps(request)
+    _, db, _, _, preview_manager = _get_deps(request)
     if await db.get_session(session_id) is None:
         raise HTTPException(status_code=404, detail="Session not found.")
-    return await db.list_command_logs(session_id)
+    logs = await db.list_command_logs(session_id)
+    updated_logs: list[CommandLogRecord] = []
+    for log in logs:
+        active = preview_manager.is_active(log.id)
+        previews = [
+            {**p, "active": active if p.get("is_background") else False}
+            for p in log.preview_urls
+        ]
+        updated_logs.append(log.model_copy(update={"preview_urls": previews}))
+    return updated_logs
+
+
+@router.post("/sessions/{session_id}/commands/{command_log_id}/stop")
+async def stop_background_command(
+    request: Request, session_id: str, command_log_id: str
+) -> dict:
+    _, db, _, _, preview_manager = _get_deps(request)
+    if await db.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    log = await db.get_command_log(command_log_id)
+    if log is None or log.session_id != session_id:
+        raise HTTPException(status_code=404, detail="Command log not found.")
+    stopped = await preview_manager.stop(command_log_id)
+    return {"stopped": stopped, "command_log_id": command_log_id}
+
+
+@router.get("/sessions/{session_id}/previews", response_model=list[PreviewUrlItem])
+async def list_session_previews(request: Request, session_id: str) -> list[PreviewUrlItem]:
+    _, db, _, _, preview_manager = _get_deps(request)
+    if await db.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    logs = await db.list_command_logs(session_id)
+    items: list[PreviewUrlItem] = []
+    for log in logs:
+        active = preview_manager.is_active(log.id)
+        for p in log.preview_urls:
+            items.append(
+                PreviewUrlItem(
+                    command_log_id=str(p.get("command_log_id", log.id)),
+                    port=int(p["port"]),
+                    url=str(p.get("url", "")),
+                    local_url=str(p.get("local_url", f"http://localhost:{p['port']}/")),
+                    scheme=str(p.get("scheme", "http")),
+                    path=str(p.get("path", "/")),
+                    is_background=bool(p.get("is_background", log.is_background)),
+                    active=active if log.is_background else False,
+                )
+            )
+    return items

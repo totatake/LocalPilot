@@ -20,6 +20,31 @@ export type TabId = "chat" | "plan" | "diff" | "terminal";
 
 export type SSEConnectionStatus = "connected" | "reconnecting" | "disconnected";
 
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  path: string;
+  description: string;
+  is_default: boolean;
+  exists: boolean;
+  is_git_repo: boolean;
+  active_session_count: number;
+  total_session_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PreviewUrlItem {
+  command_log_id: string;
+  port: number;
+  url: string;
+  local_url: string;
+  scheme: string;
+  path: string;
+  is_background: boolean;
+  active: boolean;
+}
+
 export interface SessionSummary {
   id: string;
   title: string;
@@ -30,6 +55,9 @@ export interface SessionSummary {
   state: SessionState;
   plan_version: number;
   error_message: string | null;
+  is_running: boolean;
+  has_pending_approval: boolean;
+  active_preview_count: number;
   created_at: string;
   updated_at: string;
 }
@@ -66,6 +94,7 @@ export interface ApprovalPreview {
   workdir?: string;
   timeout_sec?: number;
   warnings?: string[];
+  background?: boolean;
 }
 
 export interface ApprovalRecord {
@@ -103,6 +132,8 @@ export interface CommandLogRecord {
   exit_code: number | null;
   output: string;
   llm_output_tail: string;
+  is_background: boolean;
+  preview_urls: PreviewUrlItem[];
   started_at: string;
   finished_at: string | null;
 }
@@ -163,6 +194,8 @@ export interface HealthResponse {
   rg_available: boolean;
   llm_model: string;
   llm_base_url: string;
+  tailscale_host: string;
+  preview_scheme: string;
 }
 
 export interface SSEEventEnvelope {

@@ -18,6 +18,7 @@ from app.models import (
     CommandLogRecord,
     CommandStatus,
     MessageRecord,
+    ProjectRecord,
     SessionDetail,
     SessionState,
     SessionSummary,
@@ -30,6 +31,16 @@ def utc_now_iso() -> str:
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -102,6 +113,8 @@ CREATE TABLE IF NOT EXISTS command_logs (
     exit_code INTEGER,
     output TEXT NOT NULL DEFAULT '',
     llm_output_tail TEXT NOT NULL DEFAULT '',
+    is_background INTEGER NOT NULL DEFAULT 0,
+    preview_urls_json TEXT NOT NULL DEFAULT '[]',
     started_at TEXT NOT NULL,
     finished_at TEXT
 );
@@ -121,7 +134,7 @@ async def _table_columns(conn: aiosqlite.Connection, table: str) -> set[str]:
 
 
 async def _run_migrations(conn: aiosqlite.Connection) -> None:
-    """Safely upgrade pre-existing Phase 1 SQLite databases in place."""
+    """Safely upgrade pre-existing SQLite databases in place."""
     session_cols = await _table_columns(conn, "sessions")
     session_additions = [
         ("project_id", "TEXT NOT NULL DEFAULT 'default'"),
@@ -134,6 +147,10 @@ async def _run_migrations(conn: aiosqlite.Connection) -> None:
         if col_name not in session_cols:
             await conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
 
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at DESC)"
+    )
+
     msg_cols = await _table_columns(conn, "messages")
     if "is_compressed" not in msg_cols:
         await conn.execute(
@@ -143,6 +160,29 @@ async def _run_migrations(conn: aiosqlite.Connection) -> None:
     event_cols = await _table_columns(conn, "events")
     if "type" not in event_cols and "event_type" in event_cols:
         await conn.execute("ALTER TABLE events RENAME COLUMN event_type TO type")
+
+    cmd_cols = await _table_columns(conn, "command_logs")
+    if cmd_cols:
+        if "is_background" not in cmd_cols:
+            await conn.execute(
+                "ALTER TABLE command_logs ADD COLUMN is_background INTEGER NOT NULL DEFAULT 0"
+            )
+        if "preview_urls_json" not in cmd_cols:
+            await conn.execute(
+                "ALTER TABLE command_logs ADD COLUMN preview_urls_json TEXT NOT NULL DEFAULT '[]'"
+            )
+
+
+def _row_to_project(row: aiosqlite.Row) -> ProjectRecord:
+    return ProjectRecord(
+        id=row["id"],
+        name=row["name"],
+        path=row["path"],
+        description=row["description"],
+        is_default=bool(row["is_default"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 def _row_to_session_summary(row: aiosqlite.Row) -> SessionSummary:
@@ -217,6 +257,11 @@ def _row_to_checkpoint(row: aiosqlite.Row) -> CheckpointRecord:
 
 
 def _row_to_command_log(row: aiosqlite.Row) -> CommandLogRecord:
+    raw_previews = row["preview_urls_json"] or "[]"
+    try:
+        previews = json.loads(raw_previews)
+    except json.JSONDecodeError:
+        previews = []
     return CommandLogRecord(
         id=row["id"],
         session_id=row["session_id"],
@@ -227,6 +272,8 @@ def _row_to_command_log(row: aiosqlite.Row) -> CommandLogRecord:
         exit_code=row["exit_code"],
         output=row["output"],
         llm_output_tail=row["llm_output_tail"],
+        is_background=bool(row["is_background"]),
+        preview_urls=previews if isinstance(previews, list) else [],
         started_at=row["started_at"],
         finished_at=row["finished_at"],
     )
@@ -243,13 +290,17 @@ class Database:
     async def connect(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(str(self.db_path))
-        conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.execute("PRAGMA busy_timeout=5000;")
-        await conn.executescript(SCHEMA_SQL)
-        await _run_migrations(conn)
-        await conn.commit()
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.executescript(SCHEMA_SQL)
+            await _run_migrations(conn)
+            await conn.commit()
+        except Exception:
+            await conn.close()
+            raise
         self._conn = conn
 
     async def close(self) -> None:
@@ -262,6 +313,145 @@ class Database:
         if self._conn is None:
             raise RuntimeError("Database is not connected.")
         return self._conn
+
+    # --- Projects ---
+
+    async def ensure_default_project(self, target_path: Path) -> ProjectRecord:
+        resolved = str(target_path.expanduser().resolve())
+        name = target_path.expanduser().resolve().name or resolved
+        now = utc_now_iso()
+        async with self._write_lock:
+            async with self.conn.execute(
+                "SELECT * FROM projects WHERE is_default = 1 LIMIT 1"
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                if row["path"] != resolved:
+                    # Update default project only if the new path isn't already taken
+                    async with self.conn.execute(
+                        "SELECT id FROM projects WHERE path = ? AND id != ?",
+                        (resolved, row["id"]),
+                    ) as cur2:
+                        conflict = await cur2.fetchone()
+                    if conflict is None:
+                        await self.conn.execute(
+                            "UPDATE projects SET name = ?, path = ?, updated_at = ? WHERE id = ?",
+                            (name, resolved, now, row["id"]),
+                        )
+                        await self.conn.commit()
+                async with self.conn.execute(
+                    "SELECT * FROM projects WHERE id = ?", (row["id"],)
+                ) as cur3:
+                    updated = await cur3.fetchone()
+                return _row_to_project(updated)
+
+            # No default yet: check if path already exists
+            async with self.conn.execute(
+                "SELECT * FROM projects WHERE path = ? LIMIT 1", (resolved,)
+            ) as cur_p:
+                existing = await cur_p.fetchone()
+            if existing is not None:
+                await self.conn.execute(
+                    "UPDATE projects SET is_default = 1, updated_at = ? WHERE id = ?",
+                    (now, existing["id"]),
+                )
+                await self.conn.commit()
+                async with self.conn.execute(
+                    "SELECT * FROM projects WHERE id = ?", (existing["id"],)
+                ) as cur4:
+                    updated = await cur4.fetchone()
+                return _row_to_project(updated)
+
+            await self.conn.execute(
+                """
+                INSERT INTO projects (id, name, path, description, is_default, created_at, updated_at)
+                VALUES ('default', ?, ?, 'Default project from TARGET_PROJECT_DIR', 1, ?, ?)
+                """,
+                (name, resolved, now, now),
+            )
+            await self.conn.commit()
+        return ProjectRecord(
+            id="default",
+            name=name,
+            path=resolved,
+            description="Default project from TARGET_PROJECT_DIR",
+            is_default=True,
+            created_at=now,
+            updated_at=now,
+        )
+
+    async def get_default_project(self) -> ProjectRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM projects WHERE is_default = 1 LIMIT 1"
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_project(row) if row else None
+
+    async def list_projects(self) -> list[ProjectRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM projects ORDER BY is_default DESC, name ASC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_project(r) for r in rows]
+
+    async def get_project(self, project_id: str) -> ProjectRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM projects WHERE id = ?", (project_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_project(row) if row else None
+
+    async def get_project_by_path(self, path: str) -> ProjectRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM projects WHERE path = ?", (path,)
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_project(row) if row else None
+
+    async def create_project(
+        self,
+        name: str,
+        path: str,
+        description: str = "",
+        *,
+        is_default: bool = False,
+        project_id: str | None = None,
+    ) -> ProjectRecord:
+        pid = project_id or str(uuid.uuid4())
+        now = utc_now_iso()
+        clean_name = name.strip() or Path(path).name or path
+        clean_desc = description.strip()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO projects (id, name, path, description, is_default, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pid, clean_name, path, clean_desc, 1 if is_default else 0, now, now),
+            )
+            await self.conn.commit()
+        return ProjectRecord(
+            id=pid,
+            name=clean_name,
+            path=path,
+            description=clean_desc,
+            is_default=is_default,
+            created_at=now,
+            updated_at=now,
+        )
+
+    async def delete_project(self, project_id: str) -> bool:
+        async with self._write_lock:
+            cur = await self.conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            await self.conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def count_sessions_by_project(self) -> dict[str, int]:
+        async with self.conn.execute(
+            "SELECT project_id, COUNT(*) AS cnt FROM sessions GROUP BY project_id"
+        ) as cur:
+            rows = await cur.fetchall()
+        return {str(r["project_id"]): int(r["cnt"]) for r in rows}
 
     # --- Sessions ---
 
@@ -315,10 +505,14 @@ class Database:
             updated_at=now,
         )
 
-    async def list_sessions(self) -> list[SessionSummary]:
-        async with self.conn.execute(
-            "SELECT * FROM sessions ORDER BY updated_at DESC"
-        ) as cur:
+    async def list_sessions(self, project_id: str | None = None) -> list[SessionSummary]:
+        if project_id:
+            query = "SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at DESC"
+            params: tuple[Any, ...] = (project_id,)
+        else:
+            query = "SELECT * FROM sessions ORDER BY updated_at DESC"
+            params = ()
+        async with self.conn.execute(query, params) as cur:
             rows = await cur.fetchall()
         return [_row_to_session_summary(r) for r in rows]
 
@@ -749,6 +943,8 @@ class Database:
         command: str,
         workdir: str,
         approval_id: str | None = None,
+        *,
+        is_background: bool = False,
     ) -> CommandLogRecord:
         log_id = str(uuid.uuid4())
         now = utc_now_iso()
@@ -756,10 +952,19 @@ class Database:
             await self.conn.execute(
                 """
                 INSERT INTO command_logs
-                    (id, session_id, approval_id, command, workdir, status, exit_code, output, llm_output_tail, started_at)
-                VALUES (?, ?, ?, ?, ?, ?, NULL, '', '', ?)
+                    (id, session_id, approval_id, command, workdir, status, exit_code, output, llm_output_tail, is_background, preview_urls_json, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, '', '', ?, '[]', ?)
                 """,
-                (log_id, session_id, approval_id, command, workdir, CommandStatus.RUNNING.value, now),
+                (
+                    log_id,
+                    session_id,
+                    approval_id,
+                    command,
+                    workdir,
+                    CommandStatus.RUNNING.value,
+                    1 if is_background else 0,
+                    now,
+                ),
             )
             await self.conn.commit()
         return CommandLogRecord(
@@ -772,9 +977,36 @@ class Database:
             exit_code=None,
             output="",
             llm_output_tail="",
+            is_background=is_background,
+            preview_urls=[],
             started_at=now,
             finished_at=None,
         )
+
+    async def get_command_log(self, log_id: str) -> CommandLogRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM command_logs WHERE id = ?", (log_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_command_log(row) if row else None
+
+    async def update_command_output(self, log_id: str, output: str) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE command_logs SET output = ? WHERE id = ?",
+                (output, log_id),
+            )
+            await self.conn.commit()
+
+    async def append_command_preview_urls(
+        self, log_id: str, preview_urls: list[dict[str, Any]]
+    ) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE command_logs SET preview_urls_json = ? WHERE id = ?",
+                (json.dumps(preview_urls, ensure_ascii=False), log_id),
+            )
+            await self.conn.commit()
 
     async def update_command_log(
         self,
@@ -808,3 +1040,18 @@ class Database:
         ) as cur:
             rows = await cur.fetchall()
         return [_row_to_command_log(r) for r in rows]
+
+    async def recover_interrupted_commands(self) -> int:
+        """Mark RUNNING commands left behind after a server restart as CANCELLED."""
+        now = utc_now_iso()
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                UPDATE command_logs
+                SET status = ?, finished_at = ?
+                WHERE status = ?
+                """,
+                (CommandStatus.CANCELLED.value, now, CommandStatus.RUNNING.value),
+            )
+            await self.conn.commit()
+            return int(cur.rowcount or 0)

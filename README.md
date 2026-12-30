@@ -1,25 +1,23 @@
 # LocalPilot
 
-自宅PC上のローカルLLM（Strata 等の OpenAI 互換 API 経由で Qwen 等を実行）をバックエンドとし、Android スマートフォンから操作できるセルフホスト型コーディングエージェント **Phase 1（MVP）** です。
+自宅PC上のローカルLLM（Strata 等の OpenAI 互換 API 経由で Qwen 等を実行）をバックエンドとし、Android スマートフォンから操作できるセルフホスト型コーディングエージェント（**Phase 1 MVP + Phase 2 実装済み**）です。
 
-## 主な特徴（Phase 1）
+## 主な特徴
 
-- **バックグラウンド実行 & 再接続**: エージェントループを HTTP リクエストから分離された `asyncio.Task` として実行し、SQLite（WAL モード）へ全イベントを連番で永続化。SSE（`Last-Event-ID` 対応）により、スマホのスリープ・切断・リロード後も欠損イベントを自動復元できます。
-- **Plan / Execute モード分離**:
-  - `IDLE` / `PLANNING` / `WAITING_PLAN_APPROVAL` / `EXECUTING` / `WAITING_TOOL_APPROVAL` / `COMPLETED` / `ERROR` の 7 状態を SQLite で管理。
-  - Plan モードでは読み取り専用ツール（`list_files`, `grep_search`, `read_file`）と `update_plan` のみを許可し、`implementation_plan.md` を作成してユーザー承認を待ちます。
-- **6 つの基本ツール（Tool Calling）**:
-  1. `list_files`: `.gitignore` 等を除外したファイル一覧
-  2. `grep_search`: キーワード / 正規表現検索（`rg` 優先、未導入時は Python フォールバック）
-  3. `read_file`: `start_line` 〜 `end_line` 指定の行番号付き読み込み
-  4. `update_plan`: セッションごとの `implementation_plan.md` 作成・更新
-  5. `edit_file`: Execute モードのみ。Search & Replace 置換・新規作成対応。不一致・複数一致時はエラー終了せず修正を促すツール結果を返却。承認・適用直前にローカル Git の Shadow Ref で自動チェックポイントを作成。
-  6. `run_command`: Execute モードのみ。プロジェクト配下で実行。承認必須。コンテキスト節約のため LLM へは末尾 N 行（既定 100 行）にトリミングして返し、フルログは `[Terminal]` タブ向けに保存。
-- **Shadow Ref 自動チェックポイント**: `refs/local-pilot/checkpoints/<id>` にスナップショットを保存するため、対象リポジトリの `HEAD` ブランチ履歴を汚さず、`git diff` は常に作業全体の差分を表示できます。ロールバック時も `.gitignore` 対象ファイル（`.env`, `node_modules`, `.venv` 等）は削除されません。
-- **モバイル縦画面向け 4 タブ UI**: 画面上部に `[Chat]` `[Plan / Tasks]` `[Diff]` `[Terminal]` を配置した軽量 Thin Client（React + Vite + TypeScript）。
-- **パストラバーサル防止**: すべてのファイル操作・コマンド作業ディレクトリを `TARGET_PROJECT_DIR` 配下に制限（シンボリックリンク脱出・`.git/` 直接操作を拒否）。
+### Phase 1（MVP）
+- **バックグラウンド実行 & 再接続**: エージェントループを HTTP リクエストから分離された `asyncio.Task` として実行し、SQLite（WAL モード）へ全イベントを連番で永続化。統一 SSE（`{ id, type, payload }` / `Last-Event-ID` 対応）により、スマホのスリープ・切断・リロード後も欠損イベントを自動復元できます。
+- **Plan / Execute モード分離**: `IDLE` / `PLANNING` / `WAITING_PLAN_APPROVAL` / `EXECUTING` / `WAITING_TOOL_APPROVAL` / `COMPLETED` / `ERROR` の 7 状態を SQLite で管理。Plan モードでは読み取り専用ツールと `update_plan` のみを許可。
+- **6 つの基本ツール（Tool Calling）**: `list_files` / `grep_search`（`rg` 優先＋Python フォールバック） / `read_file` / `update_plan` / `edit_file`（事前検証・自動チェックポイント付き） / `run_command`（末尾 N 行トリミング＋フルログ保存）。
+- **Shadow Ref 自動チェックポイント**: `refs/local-pilot/checkpoints/<id>` にスナップショットを保存し、`HEAD` ブランチ履歴を汚さず `.gitignore` 対象ファイルを保持したまま安全にロールバック可能。
+- **パストラバーサル防止**: すべてのファイル操作・コマンド作業ディレクトリを各セッションのプロジェクトディレクトリ配下に制限。
 
-> **Phase 1 スコープと将来ロードマップ**: PWA 化（Service Worker / `manifest.json`）、Web Push 通知、複数プロジェクト切り替え UI、Tailscale ライブプレビュー検知、音声入力、モデル動的切り替え UI、コンテキスト自動圧縮は Phase 2 以降の予定です。Phase 1 では作り直しなしで拡張できるよう、SQLite の将来向けカラム（`project_id`, `project_path`, `model_name`, `plan_model_name`, `context_summary`, `is_compressed`）、`SessionManager` による並列セッション構造、統一 SSE フォーマット `{ id, type, payload }`、および `EventBus` フックを備えています。詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
+### Phase 2（スマホ最適化・PWA・複数プロジェクト・ライブプレビュー）
+- **PWA 対応**: `manifest.webmanifest`・各種アイコン・Service Worker（`/api/*` と SSE は完全バイパス）を備え、Android Chrome の「ホーム画面に追加」でスタンドアロン動作します。
+- **シンタックスハイライト付き Diff ビューア**: `highlight.js`（15 言語）による色分け、デュアル行番号ガター、ハンク（`@@ ... @@`）折りたたみ、折り返し切替、チェックポイントごとの **復元前変更プレビュー** に対応。
+- **複数プロジェクト & 並列セッション管理**: ヘッダー左のレイヤーボタン（またはプロジェクトピル）から `WorkspaceDrawer` を開き、プロジェクトディレクトリの追加・切替・削除と、複数セッションの並列稼働状況（`/api/events` グローバル SSE）を確認・切替・停止できます。
+- **Tailscale / LAN ライブプレビュー連携**: `run_command` で `background: true` を指定して開発サーバー（Vite / FastAPI / Next.js 等）を起動すると、出力からポートを自動検知して `[Chat]` および `[Terminal]` に「プレビューを開く」「URL コピー」「停止」ボタンを表示します。
+
+> **今後のロードマップ（Phase 3）**: モデル動的切り替え UI、コンテキスト自動圧縮、音声入力、Web Push 通知は Phase 3 予定です。詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
 
 ---
 
@@ -31,30 +29,36 @@ local-pilot/
 ├── .gitignore
 ├── README.md
 ├── docs/
-│   └── ROADMAP.md               # Phase 2 / Phase 3 ロードマップと拡張ポイント
+│   └── ROADMAP.md               # Phase 1 / Phase 2 / Phase 3 ロードマップ
 ├── backend/
 │   ├── requirements.txt
 │   ├── pytest.ini
 │   ├── app/
-│   │   ├── main.py              # FastAPI エントリポイント・静的フロントエンド配信
+│   │   ├── main.py              # FastAPI エントリポイント・PWA/SPA静的配信
 │   │   ├── config.py            # .env 読み込み
-│   │   ├── db.py                # aiosqlite（WALモード）・自動マイグレーション・スキーマ・CRUD
+│   │   ├── db.py                # aiosqlite（WALモード）・自動マイグレーション・CRUD
 │   │   ├── models.py            # Enum / Pydantic DTO
 │   │   ├── security.py          # パストラバーサル防止・コマンド警告解析
-│   │   ├── event_bus.py         # 連番イベント永続化・統一SSE配信・フック・バッチ処理
+│   │   ├── preview_detector.py  # ポート検知・Tailscale URL生成・BGプロセス管理
+│   │   ├── event_bus.py         # 連番イベント永続化・統一SSE / 概要SSE・フック
 │   │   ├── llm_client.py        # OpenAI互換ストリーミングクライアント（model切替対応）
-│   │   ├── git_checkpoint.py    # Shadow Ref チェックポイント・diff・ロールバック
-│   │   ├── tools/               # 6つの基本ツール
+│   │   ├── git_checkpoint.py    # Shadow Ref チェックポイント・diff・プレビュー・ロールバック
+│   │   ├── tools/               # 6つの基本ツール（backgroundコマンド対応）
 │   │   ├── agent/               # プロンプト・ステートマシン・SessionManager
-│   │   └── routers/             # REST + SSE エンドポイント
+│   │   └── routers/             # projects / sessions / workspace API
 │   └── tests/                   # pytest 自動テスト
 └── frontend/
     ├── package.json
     ├── vite.config.ts
+    ├── public/
+    │   ├── manifest.webmanifest # PWAマニフェスト
+    │   ├── sw.js                # Service Worker（API/SSEバイパス）
+    │   └── icons/               # PNG / SVG / maskable アイコン
     └── src/
-        ├── api/                 # REST & 統一SSE（onmessage / Last-Event-ID対応）クライアント
-        ├── components/          # HeaderBar / TabBar / Chat / Plan / Diff / Terminal / ApprovalCard
-        └── styles/app.css       # モバイル縦画面ダークUI（セーフエリア対応）
+        ├── api/                 # REST & 統一SSE / Overview SSEクライアント
+        ├── utils/highlight.ts   # highlight.js 言語登録
+        ├── components/          # HeaderBar / TabBar / Chat / Plan / Diff / DiffViewer / Terminal / PreviewCard / WorkspaceDrawer / ApprovalCard
+        └── styles/app.css       # モバイル縦画面ダークUI・セーフエリア・hljs配色
 ```
 
 ---
@@ -66,6 +70,8 @@ local-pilot/
 - Git
 - （推奨）`ripgrep` (`rg`) — なければ Python 正規表現フォールバックが動作
 - OpenAI 互換 API を提供するローカル LLM サーバー（Strata 経由の Qwen 等）
+
+> **Windows 自宅 PC での推奨構成**: Strata は Windows Native 側のままでも、**LocalPilot 本体と対象リポジトリは WSL2（Ubuntu / `~/...` の ext4 領域）で動かすこと**を推奨します。Windows 11 の場合は `%USERPROFILE%\.wslconfig` に `[wsl2]` / `networkingMode=mirrored` を設定すると、WSL2→Windows（Strata）およびスマホ→WSL2（LocalPilot・ライブプレビュー）の双方がそのまま疎通します。
 
 ---
 
@@ -84,9 +90,17 @@ LLM_BASE_URL=http://127.0.0.1:8080/v1
 LLM_API_KEY=local-dummy-key
 LLM_MODEL=qwen2.5-coder-32b-instruct
 TARGET_PROJECT_DIR=/path/to/your/target-git-repo
+
+# Phase 2 オプション
+# TAILSCALE_HOST=my-pc.tailxxxx.ts.net
+# PREVIEW_SCHEME=http
+# ALLOWED_PROJECT_ROOTS=/home/user/projects
+# BACKGROUND_STARTUP_WAIT_SEC=8
 ```
 
-> `TARGET_PROJECT_DIR` は Git 初期化済みのプロジェクトディレクトリを指定してください（自動チェックポイント・`git diff`・ロールバックが有効になります）。
+> - `TARGET_PROJECT_DIR` は初期プロジェクト（`default`）として自動登録されます。Git 初期化済みディレクトリを指定してください。
+> - `TAILSCALE_HOST` を空のままにすると、スマホからアクセスしているホスト名（LAN IP や Tailscale IP）を自動利用してプレビュー URL を生成します。
+> - `ALLOWED_PROJECT_ROOTS` を指定すると、UI から追加登録できるプロジェクトディレクトリをその配下に制限できます。
 
 ### 2. バックエンドのセットアップ
 
@@ -162,8 +176,11 @@ npm run dev
    - **Reject**（差し戻し理由テキスト任意）で LLM に修正を促すことができます。
    - **Approve** で適用前に Git 自動チェックポイントを作成してから実行されます。
 5. `[Diff]` タブで現在の `git diff`（新規未追跡ファイル含む）と **最新チェックポイントへロールバック** ボタンの動作を確認します。
-6. `[Terminal]` タブで `run_command` の実行履歴・フル出力を確認します。
-7. 実行中や承認待ちの状態でスマホのブラウザをリロードしても、状態・メッセージ・承認カードが復元されることを確認できます。
+6. `[Terminal]` タブで `run_command` の実行履歴・フル出力を確認します。`background: true` で開発サーバーを起動した場合は、`[Chat]` と `[Terminal]` に表示されるライブプレビューボタンからアクセス・停止できます。
+7. ヘッダー左のレイヤーボタン（`WorkspaceDrawer`）から複数プロジェクトの追加・切替・並列セッション状況を確認できます。
+8. Android Chrome のメニューから「ホーム画面に追加」（またはヘッダーのインストールアイコン）で PWA として起動できます。
+   - **補足**: ブラウザの仕様上、Service Worker の登録・インストールプロンプトは `http://localhost` または HTTPS 環境で有効です。Tailscale 経由で利用する場合は `tailscale serve` 等で HTTPS 化すると完全な PWA として動作します。
+9. 実行中や承認待ちの状態でスマホのブラウザをリロードしても、状態・メッセージ・承認カードが復元されることを確認できます。
 
 ---
 

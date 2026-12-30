@@ -1,38 +1,12 @@
 import { useState } from "react";
 import { AlertTriangle, Check, FileEdit, Terminal, X } from "lucide-react";
 import type { ApprovalRecord } from "../types";
+import { DiffViewer } from "./DiffViewer";
 
 interface ApprovalCardProps {
   approval: ApprovalRecord;
   busy: boolean;
   onDecision: (decision: "approve" | "reject", reason?: string) => Promise<void>;
-}
-
-export function DiffLines({ diff }: { diff: string }) {
-  const lines = diff.split("\n");
-  return (
-    <pre className="diff-pre">
-      {lines.map((line, i) => {
-        let cls = "diff-ctx";
-        if (line.startsWith("+++") || line.startsWith("---")) {
-          cls = "diff-meta";
-        } else if (line.startsWith("@@")) {
-          cls = "diff-hunk";
-        } else if (line.startsWith("+")) {
-          cls = "diff-add";
-        } else if (line.startsWith("-")) {
-          cls = "diff-del";
-        } else if (line.startsWith("diff --git") || line.startsWith("new file")) {
-          cls = "diff-meta";
-        }
-        return (
-          <div key={i} className={`diff-line ${cls}`}>
-            {line || " "}
-          </div>
-        );
-      })}
-    </pre>
-  );
 }
 
 export function ApprovalCard({ approval, busy, onDecision }: ApprovalCardProps) {
@@ -54,6 +28,8 @@ export function ApprovalCard({ approval, busy, onDecision }: ApprovalCardProps) 
             ? preview.is_new_file
               ? "NEW FILE"
               : `+${preview.additions ?? 0} / -${preview.deletions ?? 0}`
+            : preview.background
+            ? "BACKGROUND SERVER"
             : "SHELL"}
         </span>
       </div>
@@ -61,8 +37,12 @@ export function ApprovalCard({ approval, busy, onDecision }: ApprovalCardProps) 
       {isEdit ? (
         <div className="approval-body">
           <div className="approval-path">{preview.path ?? ""}</div>
-          <div className="diff-scroll">
-            <DiffLines diff={preview.diff ?? "(diff empty)"} />
+          <div className="approval-diff-wrap">
+            <DiffViewer
+              diff={preview.diff ?? "(diff empty)"}
+              filePath={preview.path}
+              wrapLines={false}
+            />
           </div>
           <p className="approval-note">
             承認すると、編集直前にGit自動チェックポイントを作成します。
@@ -71,8 +51,12 @@ export function ApprovalCard({ approval, busy, onDecision }: ApprovalCardProps) 
       ) : (
         <div className="approval-body">
           <div className="approval-meta">
-            workdir: <code>{preview.workdir ?? "."}</code> / timeout:{" "}
-            <code>{preview.timeout_sec ?? 60}s</code>
+            workdir: <code>{preview.workdir ?? "."}</code>
+            {preview.background ? (
+              <> / <strong>バックグラウンド起動</strong></>
+            ) : (
+              <> / timeout: <code>{preview.timeout_sec ?? 60}s</code></>
+            )}
           </div>
           <pre className="command-preview">{preview.command ?? ""}</pre>
           {preview.warnings && preview.warnings.length > 0 && (

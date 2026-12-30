@@ -1,18 +1,25 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api/client";
-import { SessionEventStream, setStoredLastEventId } from "./api/sse";
+import {
+  OverviewEventStream,
+  SessionEventStream,
+  setStoredLastEventId,
+} from "./api/sse";
 import { ChatTab } from "./components/ChatTab";
 import { DiffTab } from "./components/DiffTab";
 import { HeaderBar } from "./components/HeaderBar";
 import { PlanTab } from "./components/PlanTab";
 import { TabBar } from "./components/TabBar";
 import { TerminalTab } from "./components/TerminalTab";
+import { WorkspaceDrawer } from "./components/WorkspaceDrawer";
 import type {
   ApprovalRecord,
   CommandLogRecord,
   CommandStatus,
   DiffResponse,
   MessageRecord,
+  PreviewUrlItem,
+  ProjectRecord,
   SSEConnectionStatus,
   SSEEventEnvelope,
   SessionDetail,
@@ -27,7 +34,16 @@ interface StreamingBuffer {
   reasoning: string;
 }
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
 export function App() {
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [activeProjectFilter, setActiveProjectFilter] = useState<string>("all");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [projectName, setProjectName] = useState("");
@@ -45,12 +61,15 @@ export function App() {
   const [diffLoading, setDiffLoading] = useState(false);
   const [commands, setCommands] = useState<CommandLogRecord[]>([]);
   const [commandsLoading, setCommandsLoading] = useState(false);
+  const [previews, setPreviews] = useState<PreviewUrlItem[]>([]);
 
   const [sseStatus, setSseStatus] = useState<SSEConnectionStatus>("disconnected");
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const streamRef = useRef<SessionEventStream | null>(null);
+  const overviewRef = useRef<OverviewEventStream | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -59,29 +78,87 @@ export function App() {
     }, 3000);
   }, []);
 
-  const loadDiff = useCallback(async (sessionId: string) => {
-    setDiffLoading(true);
-    try {
-      const data = await api.getDiff(sessionId);
-      setDiff(data);
-    } catch (err) {
-      showToast(`Diff取得エラー: ${(err as Error).message}`);
-    } finally {
-      setDiffLoading(false);
-    }
-  }, [showToast]);
+  const refreshProjectsAndSessions = useCallback(async () => {
+    const [projList, sessList] = await Promise.all([
+      api.listProjects(),
+      api.listSessions(),
+    ]);
+    setProjects(projList);
+    setSessions(sessList);
+    return { projList, sessList };
+  }, []);
 
-  const loadCommands = useCallback(async (sessionId: string) => {
-    setCommandsLoading(true);
-    try {
-      const data = await api.listCommands(sessionId);
-      setCommands(data);
-    } catch (err) {
-      showToast(`ログ取得エラー: ${(err as Error).message}`);
-    } finally {
-      setCommandsLoading(false);
-    }
-  }, [showToast]);
+  const loadDiff = useCallback(
+    async (sessionId: string) => {
+      setDiffLoading(true);
+      try {
+        const data = await api.getDiff(sessionId);
+        setDiff(data);
+      } catch (err) {
+        showToast(`Diff取得エラー: ${(err as Error).message}`);
+      } finally {
+        setDiffLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  const loadCommandsAndPreviews = useCallback(
+    async (sessionId: string) => {
+      setCommandsLoading(true);
+      try {
+        const [cmds, prevs] = await Promise.all([
+          api.listCommands(sessionId),
+          api.listPreviews(sessionId),
+        ]);
+        setCommands(cmds);
+        setPreviews(prevs);
+      } catch (err) {
+        showToast(`ログ取得エラー: ${(err as Error).message}`);
+      } finally {
+        setCommandsLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleOverviewEvent = useCallback(
+    (ev: SSEEventEnvelope) => {
+      if (!ev.session_id) return;
+      const sid = ev.session_id;
+      const p = ev.payload;
+
+      if (ev.type === "state_changed") {
+        const next = p.state as SessionState;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sid
+              ? {
+                  ...s,
+                  state: next,
+                  is_running: next === "PLANNING" || next === "EXECUTING",
+                  error_message: (p.error_message as string | null) ?? null,
+                }
+              : s
+          )
+        );
+        void api.listProjects().then(setProjects).catch(() => {});
+      } else if (ev.type === "session_updated" && typeof p.title === "string") {
+        const title = p.title;
+        setSessions((prev) =>
+          prev.map((s) => (s.id === sid ? { ...s, title } : s))
+        );
+      } else if (
+        ev.type === "approval_requested" ||
+        ev.type === "approval_resolved" ||
+        ev.type === "preview_url_detected" ||
+        ev.type === "command_finished"
+      ) {
+        void api.listSessions().then(setSessions).catch(() => {});
+      }
+    },
+    []
+  );
 
   const handleSSEEvent = useCallback(
     (sessionId: string, ev: SSEEventEnvelope) => {
@@ -92,17 +169,6 @@ export function App() {
           const next = p.state as SessionState;
           setState(next);
           setErrorMessage((p.error_message as string | null) ?? null);
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sessionId
-                ? {
-                    ...s,
-                    state: next,
-                    error_message: (p.error_message as string | null) ?? null,
-                  }
-                : s
-            )
-          );
           break;
         }
         case "session_updated": {
@@ -205,6 +271,8 @@ export function App() {
               exit_code: null,
               output: "",
               llm_output_tail: "",
+              is_background: Boolean(p.is_background),
+              preview_urls: [],
               started_at: ev.created_at ?? new Date().toISOString(),
               finished_at: null,
             };
@@ -226,6 +294,39 @@ export function App() {
           }
           break;
         }
+        case "preview_url_detected": {
+          const item: PreviewUrlItem = {
+            command_log_id: String(p.command_log_id ?? ""),
+            port: Number(p.port ?? 0),
+            url: String(p.url ?? ""),
+            local_url: String(p.local_url ?? ""),
+            scheme: String(p.scheme ?? "http"),
+            path: String(p.path ?? "/"),
+            is_background: Boolean(p.is_background),
+            active: Boolean(p.active),
+          };
+          if (item.port > 0) {
+            setPreviews((prev) =>
+              prev.some(
+                (x) =>
+                  x.command_log_id === item.command_log_id &&
+                  x.port === item.port
+              )
+                ? prev
+                : [item, ...prev]
+            );
+            setCommands((prev) =>
+              prev.map((c) =>
+                c.id === item.command_log_id &&
+                !c.preview_urls.some((x) => x.port === item.port)
+                  ? { ...c, preview_urls: [...c.preview_urls, item] }
+                  : c
+              )
+            );
+            showToast(`プレビューポート :${item.port} を検知しました`);
+          }
+          break;
+        }
         case "command_finished": {
           const id = String(p.command_log_id ?? "");
           if (id) {
@@ -240,8 +341,17 @@ export function App() {
                           ? p.exit_code
                           : c.exit_code,
                       finished_at: ev.created_at ?? new Date().toISOString(),
+                      preview_urls: c.preview_urls.map((pr) => ({
+                        ...pr,
+                        active: false,
+                      })),
                     }
                   : c
+              )
+            );
+            setPreviews((prev) =>
+              prev.map((pr) =>
+                pr.command_log_id === id ? { ...pr, active: false } : pr
               )
             );
           }
@@ -288,7 +398,7 @@ export function App() {
       setPendingApproval(detail.pending_approval);
       setStoredLastEventId(detail.id, detail.latest_event_id);
 
-      await Promise.all([loadDiff(detail.id), loadCommands(detail.id)]);
+      await Promise.all([loadDiff(detail.id), loadCommandsAndPreviews(detail.id)]);
 
       const stream = new SessionEventStream({
         sessionId: detail.id,
@@ -299,25 +409,37 @@ export function App() {
       streamRef.current = stream;
       stream.start();
     },
-    [handleSSEEvent, loadCommands, loadDiff]
+    [handleSSEEvent, loadCommandsAndPreviews, loadDiff]
   );
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    return () => window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+  }, []);
 
   useEffect(() => {
     let mounted = true;
     async function init() {
       try {
-        const [health, list] = await Promise.all([
+        const [health, { sessList }] = await Promise.all([
           api.getHealth(),
-          api.listSessions(),
+          refreshProjectsAndSessions(),
         ]);
         if (!mounted) return;
         setProjectName(health.project_name);
 
-        if (list.length > 0) {
-          setSessions(list);
-          await hydrateSession(list[0].id);
+        const overview = new OverviewEventStream(handleOverviewEvent);
+        overviewRef.current = overview;
+        overview.start();
+
+        if (sessList.length > 0) {
+          await hydrateSession(sessList[0].id);
         } else {
-          const created = await api.createSession("New Session");
+          const created = await api.createSession("New Session", "default");
           if (!mounted) return;
           setSessions([created]);
           await hydrateSession(created.id);
@@ -330,8 +452,34 @@ export function App() {
     return () => {
       mounted = false;
       streamRef.current?.stop();
+      overviewRef.current?.stop();
     };
-  }, [hydrateSession, showToast]);
+  }, [handleOverviewEvent, hydrateSession, refreshProjectsAndSessions, showToast]);
+
+  const activePreviews = useMemo(
+    () => previews.filter((p) => p.active),
+    [previews]
+  );
+
+  const otherActiveCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          s.id !== activeSessionId &&
+          (s.is_running ||
+            s.state === "PLANNING" ||
+            s.state === "EXECUTING" ||
+            s.state === "WAITING_PLAN_APPROVAL" ||
+            s.state === "WAITING_TOOL_APPROVAL")
+      ).length,
+    [sessions, activeSessionId]
+  );
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    setInstallPrompt(null);
+  };
 
   const handleSelectSession = async (sessionId: string) => {
     if (!sessionId || sessionId === activeSessionId) return;
@@ -342,14 +490,71 @@ export function App() {
     }
   };
 
-  const handleCreateSession = async () => {
+  const handleCreateSession = async (projectId?: string) => {
     try {
-      const created = await api.createSession("New Session");
-      setSessions((prev) => [created, ...prev]);
+      const targetPid =
+        projectId ??
+        (activeProjectFilter !== "all" ? activeProjectFilter : undefined) ??
+        sessions.find((s) => s.id === activeSessionId)?.project_id ??
+        "default";
+      const created = await api.createSession("New Session", targetPid);
+      await refreshProjectsAndSessions();
       setActiveTab("chat");
       await hydrateSession(created.id);
     } catch (err) {
       showToast(`セッション作成エラー: ${(err as Error).message}`);
+    }
+  };
+
+  const handleAddProject = async (path: string, name?: string) => {
+    setBusy(true);
+    try {
+      const created = await api.createProject(path, name);
+      await refreshProjectsAndSessions();
+      setActiveProjectFilter(created.id);
+      showToast(`プロジェクトを登録しました: ${created.name}`);
+    } catch (err) {
+      showToast(`プロジェクト登録エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    setBusy(true);
+    try {
+      await api.deleteProject(projectId);
+      if (activeProjectFilter === projectId) {
+        setActiveProjectFilter("all");
+      }
+      await refreshProjectsAndSessions();
+      showToast("プロジェクト登録を解除しました");
+    } catch (err) {
+      showToast(`プロジェクト削除エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    setBusy(true);
+    try {
+      await api.deleteSession(sessionId);
+      const { sessList } = await refreshProjectsAndSessions();
+      if (sessionId === activeSessionId) {
+        if (sessList.length > 0) {
+          await hydrateSession(sessList[0].id);
+        } else {
+          const created = await api.createSession("New Session", "default");
+          await refreshProjectsAndSessions();
+          await hydrateSession(created.id);
+        }
+      }
+      showToast("セッションを削除しました");
+    } catch (err) {
+      showToast(`セッション削除エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -365,11 +570,12 @@ export function App() {
     }
   };
 
-  const handleCancel = async () => {
-    if (!activeSessionId) return;
+  const handleCancel = async (sessionId?: string) => {
+    const targetId = sessionId ?? activeSessionId;
+    if (!targetId) return;
     setBusy(true);
     try {
-      await api.cancelSession(activeSessionId);
+      await api.cancelSession(targetId);
       showToast("エージェントを停止しました");
     } catch (err) {
       showToast(`停止エラー: ${(err as Error).message}`);
@@ -423,6 +629,20 @@ export function App() {
     }
   };
 
+  const handleStopCommand = async (commandLogId: string) => {
+    if (!activeSessionId) return;
+    setBusy(true);
+    try {
+      await api.stopCommand(activeSessionId, commandLogId);
+      await loadCommandsAndPreviews(activeSessionId);
+      showToast("バックグラウンドサーバーを停止しました");
+    } catch (err) {
+      showToast(`停止エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="app-shell">
       <HeaderBar
@@ -431,6 +651,13 @@ export function App() {
         state={state}
         sseStatus={sseStatus}
         projectName={projectName}
+        otherActiveCount={otherActiveCount}
+        canInstallPwa={installPrompt !== null}
+        onInstallPwa={() => void handleInstallPwa()}
+        onOpenDrawer={() => {
+          void refreshProjectsAndSessions();
+          setDrawerOpen(true);
+        }}
         onSelectSession={(id) => void handleSelectSession(id)}
         onCreateSession={() => void handleCreateSession()}
         onCancel={() => void handleCancel()}
@@ -442,7 +669,7 @@ export function App() {
           setActiveTab(tab);
           if (tab === "diff" && activeSessionId) void loadDiff(activeSessionId);
           if (tab === "terminal" && activeSessionId)
-            void loadCommands(activeSessionId);
+            void loadCommandsAndPreviews(activeSessionId);
         }}
         state={state}
         hasPendingApproval={pendingApproval !== null}
@@ -458,9 +685,12 @@ export function App() {
             state={state}
             errorMessage={errorMessage}
             pendingApproval={pendingApproval}
+            activePreviews={activePreviews}
             busy={busy}
             onSendMessage={handleSendMessage}
             onDecideApproval={handleDecideApproval}
+            onStopPreview={handleStopCommand}
+            onCopyUrl={(url) => showToast(`コピーしました: ${url}`)}
             onOpenPlanTab={() => setActiveTab("plan")}
           />
         )}
@@ -484,6 +714,11 @@ export function App() {
             onRefresh={() =>
               activeSessionId ? loadDiff(activeSessionId) : Promise.resolve()
             }
+            onLoadCheckpointDiff={(cpId) =>
+              activeSessionId
+                ? api.getCheckpointDiff(activeSessionId, cpId)
+                : Promise.reject(new Error("No active session"))
+            }
             onRollback={handleRollback}
           />
         )}
@@ -491,15 +726,36 @@ export function App() {
         {activeTab === "terminal" && (
           <TerminalTab
             commands={commands}
+            previews={previews}
             loading={commandsLoading}
+            busy={busy}
             onRefresh={() =>
               activeSessionId
-                ? loadCommands(activeSessionId)
+                ? loadCommandsAndPreviews(activeSessionId)
                 : Promise.resolve()
             }
+            onStopCommand={handleStopCommand}
+            onCopyUrl={(url) => showToast(`コピーしました: ${url}`)}
           />
         )}
       </main>
+
+      <WorkspaceDrawer
+        open={drawerOpen}
+        projects={projects}
+        sessions={sessions}
+        activeProjectId={activeProjectFilter}
+        activeSessionId={activeSessionId}
+        busy={busy}
+        onClose={() => setDrawerOpen(false)}
+        onSelectProjectFilter={setActiveProjectFilter}
+        onAddProject={handleAddProject}
+        onDeleteProject={handleDeleteProject}
+        onSelectSession={handleSelectSession}
+        onCreateSession={handleCreateSession}
+        onCancelSession={handleCancel}
+        onDeleteSession={handleDeleteSession}
+      />
 
       {toast && (
         <div className="toast" role="status">

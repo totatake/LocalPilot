@@ -31,9 +31,8 @@ export interface SessionEventStreamOptions {
 }
 
 /**
- * Manages an EventSource stream using the unified `{ id, type, payload }` frame format
- * via `onmessage` so future event types (preview URLs, push triggers, etc.) work without
- * updating a hardcoded event allowlist.
+ * Manages a per-session EventSource stream using the unified `{ id, type, payload }` frame format
+ * via `onmessage` with Last-Event-ID replay and Android resume handling.
  */
 export class SessionEventStream {
   private readonly sessionId: string;
@@ -116,6 +115,61 @@ export class SessionEventStream {
         }
         this.lastEventId = parsed.id;
         setStoredLastEventId(this.sessionId, parsed.id);
+        this.onEvent(parsed);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+  }
+}
+
+/**
+ * Subscribes to `/api/events` for live cross-session state, approval, and preview updates.
+ */
+export class OverviewEventStream {
+  private readonly onEvent: (event: SSEEventEnvelope) => void;
+  private es: EventSource | null = null;
+  private closed = false;
+
+  constructor(onEvent: (event: SSEEventEnvelope) => void) {
+    this.onEvent = onEvent;
+    document.addEventListener("visibilitychange", this.handleVisibilityOrOnline);
+    window.addEventListener("online", this.handleVisibilityOrOnline);
+  }
+
+  public start(): void {
+    if (this.closed) return;
+    this.openConnection();
+  }
+
+  public stop(): void {
+    this.closed = true;
+    document.removeEventListener("visibilitychange", this.handleVisibilityOrOnline);
+    window.removeEventListener("online", this.handleVisibilityOrOnline);
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+  }
+
+  private handleVisibilityOrOnline = (): void => {
+    if (this.closed || document.visibilityState === "hidden") return;
+    if (!this.es || this.es.readyState !== EventSource.OPEN) {
+      if (this.es) {
+        this.es.close();
+        this.es = null;
+      }
+      this.openConnection();
+    }
+  };
+
+  private openConnection(): void {
+    const es = new EventSource("/api/events");
+    this.es = es;
+    es.onmessage = (rawEvent: MessageEvent<string>) => {
+      if (this.closed || this.es !== es) return;
+      try {
+        const parsed = JSON.parse(rawEvent.data) as SSEEventEnvelope;
         this.onEvent(parsed);
       } catch {
         // ignore malformed frames

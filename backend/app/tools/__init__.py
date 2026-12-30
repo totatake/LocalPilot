@@ -183,6 +183,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "type": "number",
                         "description": "Optional timeout in seconds.",
                     },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Set true for long-running dev servers (e.g. Vite/FastAPI preview) so the server stays running in background.",
+                        "default": False,
+                    },
                 },
                 "required": ["command"],
             },

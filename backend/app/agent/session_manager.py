@@ -24,6 +24,7 @@ from app.models import (
     SessionDetail,
     SessionState,
 )
+from app.preview_detector import PreviewProcessManager
 from app.tools import PLAN_MODE_TOOL_NAMES, get_tools_for_mode
 from app.tools.command import execute_command, prepare_command
 from app.tools.edit import apply_edit, prepare_edit
@@ -68,12 +69,23 @@ class SessionManager:
         event_bus: EventBus,
         settings: Settings,
         llm_client: LLMClientProtocol,
+        preview_manager: PreviewProcessManager | None = None,
     ) -> None:
         self.db = db
         self.event_bus = event_bus
         self.settings = settings
         self.llm_client = llm_client
+        self.preview_manager = preview_manager or PreviewProcessManager()
         self._sessions: dict[str, SessionRuntime] = {}
+        self._project_git_locks: dict[str, asyncio.Lock] = {}
+
+    def get_project_lock(self, project_path: Path) -> asyncio.Lock:
+        key = str(project_path.expanduser().resolve())
+        lock = self._project_git_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._project_git_locks[key] = lock
+        return lock
 
     def _get_or_create_runtime(self, session_id: str) -> SessionRuntime:
         runtime = self._sessions.get(session_id)
@@ -110,7 +122,8 @@ class SessionManager:
         return session.model_name.strip() or self.settings.llm_model
 
     async def recover_on_startup(self) -> None:
-        """Recover sessions left mid-flight when the server previously stopped."""
+        """Recover sessions and background commands left mid-flight when the server previously stopped."""
+        await self.db.recover_interrupted_commands()
         interrupted_ids = await self.db.recover_interrupted_sessions()
         for sid in interrupted_ids:
             await self.event_bus.publish(
@@ -128,13 +141,14 @@ class SessionManager:
             )
 
     async def shutdown(self) -> None:
-        """Cancel all running background tasks cleanly on server shutdown."""
+        """Cancel all running background tasks and dev servers cleanly on server shutdown."""
         tasks = [rt.task for rt in self._sessions.values() if rt.task is not None]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._sessions.clear()
+        await self.preview_manager.stop_all()
 
     async def _transition(
         self,
@@ -440,31 +454,32 @@ class SessionManager:
     async def _execute_approved_edit(
         self, session_id: str, target_root: Path, approval: ApprovalRecord
     ) -> str:
-        args = approval.arguments
-        proposal, err = prepare_edit(
-            target_root,
-            path=str(args.get("path", "")),
-            old_str=str(args.get("old_str", "")),
-            new_str=str(args.get("new_str", "")),
-            create_if_missing=bool(args.get("create_if_missing", False)),
-        )
-        if err or proposal is None:
-            return err or "Edit failed validation before applying."
-
-        checkpoint_note = ""
-        try:
-            cp_id = await self._create_checkpoint_if_git(
-                session_id, approval.id, target_root, proposal.rel_path
+        async with self.get_project_lock(target_root):
+            args = approval.arguments
+            proposal, err = prepare_edit(
+                target_root,
+                path=str(args.get("path", "")),
+                old_str=str(args.get("old_str", "")),
+                new_str=str(args.get("new_str", "")),
+                create_if_missing=bool(args.get("create_if_missing", False)),
             )
-            if cp_id:
-                checkpoint_note = f" (checkpoint: {cp_id[:8]})"
-        except GitCheckpointError as exc:
-            checkpoint_note = f" (warning: checkpoint skipped - {exc})"
+            if err or proposal is None:
+                return err or "Edit failed validation before applying."
 
-        ok, summary = apply_edit(target_root, proposal)
-        if not ok:
-            return summary
-        return summary + checkpoint_note
+            checkpoint_note = ""
+            try:
+                cp_id = await self._create_checkpoint_if_git(
+                    session_id, approval.id, target_root, proposal.rel_path
+                )
+                if cp_id:
+                    checkpoint_note = f" (checkpoint: {cp_id[:8]})"
+            except GitCheckpointError as exc:
+                checkpoint_note = f" (warning: checkpoint skipped - {exc})"
+
+            ok, summary = apply_edit(target_root, proposal)
+            if not ok:
+                return summary
+            return summary + checkpoint_note
 
     async def _execute_approved_command(
         self, session_id: str, target_root: Path, approval: ApprovalRecord
@@ -476,6 +491,7 @@ class SessionManager:
             workdir=str(args.get("workdir", ".")),
             timeout_sec=args.get("timeout_sec"),
             default_timeout_sec=self.settings.command_timeout_sec,
+            background=bool(args.get("background", False)),
         )
         if err or preview is None:
             return err or "Command failed validation before execution."
@@ -487,6 +503,10 @@ class SessionManager:
             approval_id=approval.id,
             preview=preview,
             tail_lines=self.settings.command_output_tail_lines,
+            preview_manager=self.preview_manager,
+            tailscale_host=self.settings.tailscale_host,
+            preview_scheme=self.settings.preview_scheme,
+            startup_wait_sec=self.settings.background_startup_wait_sec,
         )
         return llm_result
 
@@ -746,6 +766,7 @@ class SessionManager:
                     workdir=str(args.get("workdir", ".")),
                     timeout_sec=args.get("timeout_sec"),
                     default_timeout_sec=self.settings.command_timeout_sec,
+                    background=bool(args.get("background", False)),
                 )
                 if err or preview is None:
                     await self._emit_tool_result(
@@ -758,6 +779,7 @@ class SessionManager:
                     "workdir": preview["workdir"],
                     "timeout_sec": preview["timeout_sec"],
                     "warnings": preview["warnings"],
+                    "background": preview["background"],
                 }
                 resolved = await self._wait_for_approval(
                     session_id, tc.id, tc.name, args, ui_preview

@@ -33,6 +33,19 @@ def format_sse_event(event: StoredEvent) -> str:
     return f"id: {event.id}\ndata: {data}\n\n"
 
 
+OVERVIEW_EVENT_TYPES = frozenset(
+    {
+        "state_changed",
+        "session_updated",
+        "approval_requested",
+        "approval_resolved",
+        "preview_url_detected",
+        "command_finished",
+        "error",
+    }
+)
+
+
 class EventBus:
     """Persists events sequentially to SQLite, fans out SSE updates, and notifies hooks."""
 
@@ -40,6 +53,7 @@ class EventBus:
         self.db = db
         self.keepalive_sec = keepalive_sec
         self._subscribers: dict[str, set[asyncio.Queue[StoredEvent]]] = defaultdict(set)
+        self._overview_subscribers: set[asyncio.Queue[StoredEvent]] = set()
         self._hooks: list[EventHook] = []
 
     def register_hook(self, hook: EventHook) -> None:
@@ -51,21 +65,27 @@ class EventBus:
         if hook in self._hooks:
             self._hooks.remove(hook)
 
+    def _enqueue(self, queue: asyncio.Queue[StoredEvent], event: StoredEvent) -> None:
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            # Drop oldest live item; client can always recover via Last-Event-ID from SQLite
+            try:
+                queue.get_nowait()
+                queue.put_nowait(event)
+            except (asyncio.QueueEmpty, asyncio.QueueFull):
+                pass
+
     async def publish(
         self, session_id: str, event_type: str, payload: dict[str, Any]
     ) -> StoredEvent:
         event = await self.db.insert_event(session_id, event_type, payload)
-        queues = list(self._subscribers.get(session_id, ()))
-        for queue in queues:
-            try:
-                queue.put_nowait(event)
-            except asyncio.QueueFull:
-                # Drop oldest live item; client can always recover via Last-Event-ID from SQLite
-                try:
-                    queue.get_nowait()
-                    queue.put_nowait(event)
-                except (asyncio.QueueEmpty, asyncio.QueueFull):
-                    pass
+        for queue in list(self._subscribers.get(session_id, ())):
+            self._enqueue(queue, event)
+
+        if event.type in OVERVIEW_EVENT_TYPES:
+            for queue in list(self._overview_subscribers):
+                self._enqueue(queue, event)
 
         for hook in list(self._hooks):
             try:
@@ -81,14 +101,13 @@ class EventBus:
         self, session_id: str, last_event_id: int = 0
     ) -> AsyncIterator[str]:
         """Yield SSE frames replaying missed events then streaming live events without gaps."""
-        yield "retry: 2000\n\n"
-
-        # Register live queue BEFORE reading DB so no event is missed in between
+        # Register live queue BEFORE yielding retry or reading DB so no event is missed
         queue: asyncio.Queue[StoredEvent] = asyncio.Queue(maxsize=500)
         self._subscribers[session_id].add(queue)
         sent_id = last_event_id
 
         try:
+            yield "retry: 2000\n\n"
             missed = await self.db.list_events_after(session_id, last_event_id)
             for event in missed:
                 if event.id > sent_id:
@@ -108,6 +127,22 @@ class EventBus:
             self._subscribers[session_id].discard(queue)
             if not self._subscribers[session_id]:
                 self._subscribers.pop(session_id, None)
+
+    async def subscribe_overview(self) -> AsyncIterator[str]:
+        """Yield unified SSE frames across all sessions for parallel session overview UI."""
+        queue: asyncio.Queue[StoredEvent] = asyncio.Queue(maxsize=500)
+        self._overview_subscribers.add(queue)
+        try:
+            yield "retry: 2000\n\n"
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=self.keepalive_sec)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                yield format_sse_event(event)
+        finally:
+            self._overview_subscribers.discard(queue)
 
 
 class DeltaBatcher:

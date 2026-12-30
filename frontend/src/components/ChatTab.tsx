@@ -7,8 +7,14 @@ import {
   Send,
   Wrench,
 } from "lucide-react";
-import type { ApprovalRecord, MessageRecord, SessionState } from "../types";
+import type {
+  ApprovalRecord,
+  MessageRecord,
+  PreviewUrlItem,
+  SessionState,
+} from "../types";
 import { ApprovalCard } from "./ApprovalCard";
+import { PreviewCard } from "./PreviewCard";
 
 interface StreamingBuffer {
   streamId: string;
@@ -22,6 +28,7 @@ interface ChatTabProps {
   state: SessionState;
   errorMessage: string | null;
   pendingApproval: ApprovalRecord | null;
+  activePreviews: PreviewUrlItem[];
   busy: boolean;
   onSendMessage: (content: string) => Promise<void>;
   onDecideApproval: (
@@ -29,6 +36,8 @@ interface ChatTabProps {
     decision: "approve" | "reject",
     reason?: string
   ) => Promise<void>;
+  onStopPreview: (commandLogId: string) => Promise<void>;
+  onCopyUrl: (url: string) => void;
   onOpenPlanTab: () => void;
 }
 
@@ -38,9 +47,12 @@ export function ChatTab({
   state,
   errorMessage,
   pendingApproval,
+  activePreviews,
   busy,
   onSendMessage,
   onDecideApproval,
+  onStopPreview,
+  onCopyUrl,
   onOpenPlanTab,
 }: ChatTabProps) {
   const [input, setInput] = useState("");
@@ -48,7 +60,7 @@ export function ChatTab({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, streaming?.content, pendingApproval?.id]);
+  }, [messages.length, streaming?.content, pendingApproval?.id, activePreviews.length]);
 
   const canSend =
     state === "IDLE" ||
@@ -160,6 +172,20 @@ export function ChatTab({
               </span>
             </div>
           )}
+
+        {activePreviews.length > 0 && (
+          <div className="chat-preview-list">
+            {activePreviews.map((item) => (
+              <PreviewCard
+                key={`${item.command_log_id}-${item.port}`}
+                item={item}
+                busy={busy}
+                onCopy={onCopyUrl}
+                onStop={(id) => void onStopPreview(id)}
+              />
+            ))}
+          </div>
+        )}
 
         {pendingApproval && (
           <ApprovalCard

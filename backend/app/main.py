@@ -1,4 +1,4 @@
-"""FastAPI application factory and single-port static SPA entrypoint."""
+"""FastAPI application factory and single-port static SPA / PWA entrypoint."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ from app.config import Settings
 from app.db import Database
 from app.event_bus import EventBus
 from app.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
-from app.routers import sessions, workspace
+from app.preview_detector import PreviewProcessManager
+from app.routers import projects, sessions, workspace
 
 
 def create_app(
@@ -30,14 +31,19 @@ def create_app(
         cfg.data_dir_path.mkdir(parents=True, exist_ok=True)
         db = Database(cfg.database_file_path)
         await db.connect()
+        await db.ensure_default_project(cfg.target_project_path)
 
         event_bus = EventBus(db)
+        preview_manager = PreviewProcessManager()
         client = llm_client or OpenAICompatibleLLMClient(cfg)
-        session_manager = SessionManager(db, event_bus, cfg, client)
+        session_manager = SessionManager(
+            db, event_bus, cfg, client, preview_manager=preview_manager
+        )
 
         app.state.settings = cfg
         app.state.db = db
         app.state.event_bus = event_bus
+        app.state.preview_manager = preview_manager
         app.state.session_manager = session_manager
         app.state.agent_manager = session_manager
 
@@ -48,7 +54,7 @@ def create_app(
             await session_manager.shutdown()
             await db.close()
 
-    app = FastAPI(title="LocalPilot", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="LocalPilot", version="0.2.0", lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -59,10 +65,11 @@ def create_app(
         expose_headers=["Last-Event-ID"],
     )
 
+    app.include_router(projects.router)
     app.include_router(sessions.router)
     app.include_router(workspace.router)
 
-    # Serve built frontend/dist for single-port self-hosting on LAN / Tailscale
+    # Serve built frontend/dist for single-port self-hosting & PWA on LAN / Tailscale
     dist_dir = Path(cfg.frontend_dist_dir).expanduser().resolve()
     if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
         assets_dir = dist_dir / "assets"
@@ -79,6 +86,16 @@ def create_app(
                 and candidate.is_relative_to(dist_dir)
                 and candidate.is_file()
             ):
+                if full_path == "manifest.webmanifest":
+                    return FileResponse(
+                        str(candidate), media_type="application/manifest+json"
+                    )
+                if full_path == "sw.js":
+                    return FileResponse(
+                        str(candidate),
+                        media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache"},
+                    )
                 return FileResponse(str(candidate))
             return FileResponse(str(dist_dir / "index.html"))
 

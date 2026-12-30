@@ -36,6 +36,12 @@ class CommandStatus(str, Enum):
 # --- Request DTOs ---
 
 
+class CreateProjectRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=1024)
+    name: str | None = Field(default=None, max_length=120)
+    description: str = Field(default="", max_length=500)
+
+
 class CreateSessionRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     project_id: str | None = Field(default=None, max_length=120)
@@ -56,6 +62,31 @@ class ApprovalDecisionRequest(BaseModel):
 # --- Stored / Response DTOs ---
 
 
+class ProjectRecord(BaseModel):
+    id: str
+    name: str
+    path: str
+    description: str = ""
+    is_default: bool = False
+    exists: bool = False
+    is_git_repo: bool = False
+    active_session_count: int = 0
+    total_session_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class PreviewUrlItem(BaseModel):
+    command_log_id: str
+    port: int
+    url: str = ""
+    local_url: str
+    scheme: str = "http"
+    path: str = "/"
+    is_background: bool = False
+    active: bool = False
+
+
 class SessionSummary(BaseModel):
     id: str
     title: str
@@ -66,6 +97,9 @@ class SessionSummary(BaseModel):
     state: SessionState
     plan_version: int
     error_message: str | None = None
+    is_running: bool = False
+    has_pending_approval: bool = False
+    active_preview_count: int = 0
     created_at: str
     updated_at: str
 
@@ -126,6 +160,8 @@ class CommandLogRecord(BaseModel):
     exit_code: int | None = None
     output: str = ""
     llm_output_tail: str = ""
+    is_background: bool = False
+    preview_urls: list[dict[str, Any]] = Field(default_factory=list)
     started_at: str
     finished_at: str | None = None
 
@@ -194,3 +230,5 @@ class HealthResponse(BaseModel):
     rg_available: bool
     llm_model: str
     llm_base_url: str
+    tailscale_host: str = ""
+    preview_scheme: str = "http"

@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     # Optional override for built frontend directory
     frontend_dist_dir: str = Field(default=str(_REPO_ROOT / "frontend" / "dist"))
 
+    # Phase 2: Tailscale live preview & multi-project settings
+    tailscale_host: str = Field(default="")
+    preview_scheme: str = Field(default="http")
+    allowed_project_roots: str = Field(default="")
+    background_startup_wait_sec: float = Field(default=8.0)
+
     @property
     def target_project_path(self) -> Path:
         return Path(self.target_project_dir).expanduser().resolve()
@@ -65,3 +71,14 @@ class Settings(BaseSettings):
         if not raw or raw == "*":
             return ["*"]
         return [item.strip() for item in raw.split(",") if item.strip()]
+
+    @property
+    def allowed_project_root_paths(self) -> list[Path]:
+        raw = self.allowed_project_roots.strip()
+        if not raw:
+            return []
+        return [
+            Path(item.strip()).expanduser().resolve()
+            for item in raw.split(",")
+            if item.strip()
+        ]

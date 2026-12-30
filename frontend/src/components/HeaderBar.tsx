@@ -1,4 +1,4 @@
-import { Plus, Square } from "lucide-react";
+import { Download, Layers, Plus, Square } from "lucide-react";
 import type { SSEConnectionStatus, SessionState, SessionSummary } from "../types";
 
 interface HeaderBarProps {
@@ -7,6 +7,10 @@ interface HeaderBarProps {
   state: SessionState;
   sseStatus: SSEConnectionStatus;
   projectName: string;
+  otherActiveCount: number;
+  canInstallPwa: boolean;
+  onInstallPwa: () => void;
+  onOpenDrawer: () => void;
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
   onCancel: () => void;
@@ -28,6 +32,10 @@ export function HeaderBar({
   state,
   sseStatus,
   projectName,
+  otherActiveCount,
+  canInstallPwa,
+  onInstallPwa,
+  onOpenDrawer,
   onSelectSession,
   onCreateSession,
   onCancel,
@@ -47,9 +55,29 @@ export function HeaderBar({
             aria-label={`SSE ${sseStatus}`}
           />
           <span className="brand-title">LocalPilot</span>
-          {projectName && <span className="project-pill">{projectName}</span>}
+          {projectName && (
+            <button
+              type="button"
+              className="project-pill-btn"
+              onClick={onOpenDrawer}
+              title="プロジェクト・並列セッション切替"
+            >
+              {projectName}
+            </button>
+          )}
         </div>
         <div className="header-actions">
+          {canInstallPwa && (
+            <button
+              type="button"
+              className="icon-btn compact"
+              onClick={onInstallPwa}
+              title="ホーム画面に追加"
+              aria-label="Install app"
+            >
+              <Download size={14} />
+            </button>
+          )}
           <span className={`state-badge state-${state.toLowerCase()}`}>
             {STATE_LABELS[state]}
           </span>
@@ -61,13 +89,26 @@ export function HeaderBar({
               title="実行を停止"
               aria-label="Stop agent"
             >
-              <Square size={15} fill="currentColor" />
+              <Square size={14} fill="currentColor" />
             </button>
           )}
         </div>
       </div>
 
       <div className="header-session-row">
+        <button
+          type="button"
+          className="icon-btn drawer-trigger"
+          onClick={onOpenDrawer}
+          title="プロジェクト & 並列セッション一覧"
+          aria-label="Open workspace drawer"
+        >
+          <Layers size={16} />
+          {otherActiveCount > 0 && (
+            <span className="drawer-badge">{otherActiveCount}</span>
+          )}
+        </button>
+
         <select
           className="session-select"
           value={activeSessionId ?? ""}
@@ -77,6 +118,7 @@ export function HeaderBar({
           {sessions.length === 0 && <option value="">セッションなし</option>}
           {sessions.map((s) => {
             const activeMark =
+              s.is_running ||
               s.state === "PLANNING" ||
               s.state === "EXECUTING" ||
               s.state === "WAITING_PLAN_APPROVAL" ||
