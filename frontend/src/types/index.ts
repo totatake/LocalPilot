@@ -1,0 +1,164 @@
+export type SessionState =
+  | "IDLE"
+  | "PLANNING"
+  | "WAITING_PLAN_APPROVAL"
+  | "EXECUTING"
+  | "WAITING_TOOL_APPROVAL"
+  | "COMPLETED"
+  | "ERROR";
+
+export type ApprovalStatus = "PENDING" | "APPROVED" | "REJECTED" | "CANCELLED";
+
+export type CommandStatus =
+  | "RUNNING"
+  | "COMPLETED"
+  | "FAILED"
+  | "TIMED_OUT"
+  | "CANCELLED";
+
+export type TabId = "chat" | "plan" | "diff" | "terminal";
+
+export type SSEConnectionStatus = "connected" | "reconnecting" | "disconnected";
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  state: SessionState;
+  plan_version: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolCallItem {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface MessageRecord {
+  id: number;
+  session_id: string;
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  reasoning: string;
+  tool_calls: ToolCallItem[] | null;
+  tool_call_id: string | null;
+  tool_name: string | null;
+  created_at: string;
+}
+
+export interface ApprovalPreview {
+  path?: string;
+  is_new_file?: boolean;
+  diff?: string;
+  additions?: number;
+  deletions?: number;
+  command?: string;
+  workdir?: string;
+  timeout_sec?: number;
+  warnings?: string[];
+}
+
+export interface ApprovalRecord {
+  id: string;
+  session_id: string;
+  tool_call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  preview: ApprovalPreview;
+  status: ApprovalStatus;
+  rejection_reason: string | null;
+  checkpoint_id: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface CheckpointRecord {
+  id: string;
+  session_id: string;
+  approval_id: string | null;
+  git_ref: string;
+  commit_sha: string;
+  tree_sha: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface CommandLogRecord {
+  id: string;
+  session_id: string;
+  approval_id: string | null;
+  command: string;
+  workdir: string;
+  status: CommandStatus;
+  exit_code: number | null;
+  output: string;
+  llm_output_tail: string;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface SessionDetail {
+  id: string;
+  title: string;
+  state: SessionState;
+  plan_markdown: string;
+  plan_version: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  messages: MessageRecord[];
+  pending_approval: ApprovalRecord | null;
+  latest_event_id: number;
+}
+
+export interface FileDiffItem {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface DiffResponse {
+  is_git_repo: boolean;
+  has_head: boolean;
+  total_files: number;
+  total_additions: number;
+  total_deletions: number;
+  files: FileDiffItem[];
+  raw_diff: string;
+  checkpoints: CheckpointRecord[];
+  error: string | null;
+}
+
+export interface RollbackResponse {
+  restored_files: number;
+  removed_files: number;
+  safety_checkpoint: CheckpointRecord | null;
+  rolled_back_to: CheckpointRecord;
+  diff: DiffResponse;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  project_name: string;
+  target_project_dir: string;
+  target_exists: boolean;
+  is_git_repo: boolean;
+  rg_available: boolean;
+  llm_model: string;
+  llm_base_url: string;
+}
+
+export interface SSEEventEnvelope {
+  id: number;
+  session_id: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}

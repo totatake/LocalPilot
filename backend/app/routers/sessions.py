@@ -1,0 +1,184 @@
+"""Session, messaging, plan approval, tool approval, and SSE endpoints."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+
+from app.agent.runner import AgentManager, ConflictError, NotFoundError
+from app.db import Database
+from app.event_bus import EventBus
+from app.models import (
+    ApprovalDecisionRequest,
+    ApprovalRecord,
+    ApprovalStatus,
+    CreateSessionRequest,
+    PlanResponse,
+    SendMessageRequest,
+    SessionDetail,
+    SessionSummary,
+)
+
+router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+
+
+def _get_deps(request: Request) -> tuple[Database, EventBus, AgentManager]:
+    return (
+        request.app.state.db,
+        request.app.state.event_bus,
+        request.app.state.agent_manager,
+    )
+
+
+@router.post("", response_model=SessionSummary, status_code=status.HTTP_201_CREATED)
+async def create_session(request: Request, body: CreateSessionRequest | None = None) -> SessionSummary:
+    db, _, _ = _get_deps(request)
+    title = body.title if body else None
+    return await db.create_session(title=title)
+
+
+@router.get("", response_model=list[SessionSummary])
+async def list_sessions(request: Request) -> list[SessionSummary]:
+    db, _, _ = _get_deps(request)
+    return await db.list_sessions()
+
+
+@router.get("/{session_id}", response_model=SessionDetail)
+async def get_session(request: Request, session_id: str) -> SessionDetail:
+    db, _, _ = _get_deps(request)
+    detail = await db.get_session(session_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return detail
+
+
+@router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_session(request: Request, session_id: str) -> None:
+    db, _, agent_manager = _get_deps(request)
+    detail = await db.get_session(session_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if agent_manager.is_running(session_id):
+        await agent_manager.cancel_session(session_id)
+    await db.delete_session(session_id)
+
+
+@router.post("/{session_id}/messages", status_code=status.HTTP_202_ACCEPTED)
+async def send_message(
+    request: Request, session_id: str, body: SendMessageRequest
+) -> dict:
+    _, _, agent_manager = _get_deps(request)
+    try:
+        msg = await agent_manager.submit_user_message(session_id, body.content)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"accepted": True, "message": msg.model_dump()}
+
+
+@router.post("/{session_id}/cancel")
+async def cancel_session(request: Request, session_id: str) -> dict:
+    _, _, agent_manager = _get_deps(request)
+    try:
+        new_state = await agent_manager.cancel_session(session_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"cancelled": True, "state": new_state.value}
+
+
+@router.get("/{session_id}/plan", response_model=PlanResponse)
+async def get_plan(request: Request, session_id: str) -> PlanResponse:
+    db, _, _ = _get_deps(request)
+    session = await db.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return PlanResponse(
+        session_id=session.id,
+        state=session.state,
+        plan_markdown=session.plan_markdown,
+        plan_version=session.plan_version,
+        updated_at=session.updated_at,
+    )
+
+
+@router.post("/{session_id}/plan/approve", status_code=status.HTTP_202_ACCEPTED)
+async def approve_plan(request: Request, session_id: str) -> dict:
+    _, _, agent_manager = _get_deps(request)
+    try:
+        await agent_manager.approve_plan(session_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"accepted": True, "state": "EXECUTING"}
+
+
+@router.get("/{session_id}/approvals", response_model=list[ApprovalRecord])
+async def list_approvals(
+    request: Request,
+    session_id: str,
+    approval_status: ApprovalStatus | None = Query(default=None, alias="status"),
+) -> list[ApprovalRecord]:
+    db, _, _ = _get_deps(request)
+    if await db.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return await db.list_approvals(session_id, status=approval_status)
+
+
+@router.post(
+    "/{session_id}/approvals/{approval_id}/decision",
+    response_model=ApprovalRecord,
+)
+async def decide_approval(
+    request: Request,
+    session_id: str,
+    approval_id: str,
+    body: ApprovalDecisionRequest,
+) -> ApprovalRecord:
+    _, _, agent_manager = _get_deps(request)
+    try:
+        return await agent_manager.decide_approval(
+            session_id,
+            approval_id,
+            decision=body.decision,
+            reason=body.reason,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/events")
+async def stream_events(
+    request: Request,
+    session_id: str,
+    last_event_id_query: int = Query(default=0, ge=0, alias="last_event_id"),
+) -> StreamingResponse:
+    db, event_bus, _ = _get_deps(request)
+    if await db.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    header_val = request.headers.get("Last-Event-ID")
+    last_event_id = last_event_id_query
+    if header_val is not None and header_val.strip().isdigit():
+        last_event_id = max(last_event_id, int(header_val.strip()))
+
+    async def event_generator():
+        async for frame in event_bus.subscribe(session_id, last_event_id=last_event_id):
+            if await request.is_disconnected():
+                break
+            yield frame
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

@@ -1,0 +1,230 @@
+import { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  AlertCircle,
+  ChevronRight,
+  Send,
+  Wrench,
+} from "lucide-react";
+import type { ApprovalRecord, MessageRecord, SessionState } from "../types";
+import { ApprovalCard } from "./ApprovalCard";
+
+interface StreamingBuffer {
+  streamId: string;
+  content: string;
+  reasoning: string;
+}
+
+interface ChatTabProps {
+  messages: MessageRecord[];
+  streaming: StreamingBuffer | null;
+  state: SessionState;
+  errorMessage: string | null;
+  pendingApproval: ApprovalRecord | null;
+  busy: boolean;
+  onSendMessage: (content: string) => Promise<void>;
+  onDecideApproval: (
+    approvalId: string,
+    decision: "approve" | "reject",
+    reason?: string
+  ) => Promise<void>;
+  onOpenPlanTab: () => void;
+}
+
+export function ChatTab({
+  messages,
+  streaming,
+  state,
+  errorMessage,
+  pendingApproval,
+  busy,
+  onSendMessage,
+  onDecideApproval,
+  onOpenPlanTab,
+}: ChatTabProps) {
+  const [input, setInput] = useState("");
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, streaming?.content, pendingApproval?.id]);
+
+  const canSend =
+    state === "IDLE" ||
+    state === "WAITING_PLAN_APPROVAL" ||
+    state === "COMPLETED" ||
+    state === "ERROR";
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = input.trim();
+    if (!trimmed || !canSend || busy) return;
+    setInput("");
+    await onSendMessage(trimmed);
+  };
+
+  return (
+    <div className="chat-layout">
+      <div className="chat-scroll">
+        {messages.length === 0 && !streaming && (
+          <div className="empty-state">
+            <p className="empty-title">LocalPilot 準備完了</p>
+            <p className="empty-desc">
+              修正したい内容や機能追加の指示を送信すると、まず読み取り専用の
+              Plan モードで調査し、計画書を作成します。
+            </p>
+          </div>
+        )}
+
+        {messages.map((msg) => {
+          if (msg.role === "user") {
+            return (
+              <div key={msg.id} className="msg msg-user">
+                <div className="msg-bubble user-bubble">{msg.content}</div>
+              </div>
+            );
+          }
+
+          if (msg.role === "tool") {
+            return (
+              <details key={msg.id} className="tool-pill">
+                <summary>
+                  <Wrench size={13} />
+                  <span className="tool-name">{msg.tool_name ?? "tool"}</span>
+                  <span className="tool-preview">
+                    {msg.content.split("\n")[0].slice(0, 48)}
+                  </span>
+                </summary>
+                <pre className="tool-output">{msg.content}</pre>
+              </details>
+            );
+          }
+
+          return (
+            <div key={msg.id} className="msg msg-assistant">
+              {msg.reasoning && (
+                <details className="thinking-box">
+                  <summary>思考プロセス</summary>
+                  <pre className="thinking-text">{msg.reasoning}</pre>
+                </details>
+              )}
+              {msg.content && (
+                <div className="markdown-body assistant-bubble">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    {msg.content}
+                  </ReactMarkdown>
+                </div>
+              )}
+              {msg.tool_calls && msg.tool_calls.length > 0 && (
+                <div className="tool-call-list">
+                  {msg.tool_calls.map((tc) => (
+                    <div key={tc.id} className="tool-call-chip">
+                      <Wrench size={12} />
+                      <span>{tc.function.name}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {streaming && (streaming.reasoning || streaming.content) && (
+          <div className="msg msg-assistant streaming">
+            {streaming.reasoning && (
+              <details className="thinking-box" open>
+                <summary>思考中...</summary>
+                <pre className="thinking-text">{streaming.reasoning}</pre>
+              </details>
+            )}
+            {streaming.content && (
+              <div className="markdown-body assistant-bubble">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                  {streaming.content}
+                </ReactMarkdown>
+                <span className="cursor-blink" />
+              </div>
+            )}
+          </div>
+        )}
+
+        {(state === "PLANNING" || state === "EXECUTING") &&
+          (!streaming || (!streaming.content && !streaming.reasoning)) && (
+            <div className="status-inline">
+              <span className="spinner" />
+              <span>
+                {state === "PLANNING"
+                  ? "Planモードで調査・計画中..."
+                  : "Executeモードで実行中..."}
+              </span>
+            </div>
+          )}
+
+        {pendingApproval && (
+          <ApprovalCard
+            approval={pendingApproval}
+            busy={busy}
+            onDecision={(decision, reason) =>
+              onDecideApproval(pendingApproval.id, decision, reason)
+            }
+          />
+        )}
+
+        {state === "WAITING_PLAN_APPROVAL" && (
+          <button
+            type="button"
+            className="plan-ready-banner"
+            onClick={onOpenPlanTab}
+          >
+            <div>
+              <strong>計画が作成されました</strong>
+              <p>Plan / Tasks タブで内容を確認・承認してください。</p>
+            </div>
+            <ChevronRight size={20} />
+          </button>
+        )}
+
+        {state === "ERROR" && errorMessage && (
+          <div className="error-banner" role="alert">
+            <AlertCircle size={16} />
+            <span>{errorMessage}</span>
+          </div>
+        )}
+
+        <div ref={endRef} />
+      </div>
+
+      <form className="composer" onSubmit={handleSubmit}>
+        <textarea
+          className="composer-input"
+          rows={1}
+          placeholder={
+            canSend
+              ? state === "WAITING_PLAN_APPROVAL"
+                ? "計画の修正指示を入力..."
+                : "実装したい内容や修正依頼を入力..."
+              : "処理中または承認待ちです..."
+          }
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              void handleSubmit(e);
+            }
+          }}
+          disabled={!canSend || busy}
+        />
+        <button
+          type="submit"
+          className="send-btn"
+          disabled={!canSend || busy || !input.trim()}
+          aria-label="Send message"
+        >
+          <Send size={18} />
+        </button>
+      </form>
+    </div>
+  );
+}

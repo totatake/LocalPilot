@@ -1,0 +1,712 @@
+"""Async SQLite persistence layer (WAL mode) for LocalPilot."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from app.models import (
+    ApprovalRecord,
+    ApprovalStatus,
+    CheckpointRecord,
+    CommandLogRecord,
+    CommandStatus,
+    MessageRecord,
+    SessionDetail,
+    SessionState,
+    SessionSummary,
+    StoredEvent,
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    state TEXT NOT NULL,
+    plan_markdown TEXT NOT NULL DEFAULT '',
+    plan_version INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    reasoning TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT,
+    tool_call_id TEXT,
+    tool_name TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    approval_id TEXT,
+    git_ref TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_approvals (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    tool_call_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    preview_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    rejection_reason TEXT,
+    checkpoint_id TEXT REFERENCES checkpoints(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS command_logs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    approval_id TEXT REFERENCES tool_approvals(id) ON DELETE SET NULL,
+    command TEXT NOT NULL,
+    workdir TEXT NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    output TEXT NOT NULL DEFAULT '',
+    llm_output_tail TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_approvals_session_status ON tool_approvals(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_command_logs_session ON command_logs(session_id, started_at DESC);
+"""
+
+
+def _row_to_session_summary(row: aiosqlite.Row) -> SessionSummary:
+    return SessionSummary(
+        id=row["id"],
+        title=row["title"],
+        state=SessionState(row["state"]),
+        plan_version=row["plan_version"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
+    tool_calls = json.loads(row["tool_calls_json"]) if row["tool_calls_json"] else None
+    return MessageRecord(
+        id=row["id"],
+        session_id=row["session_id"],
+        role=row["role"],
+        content=row["content"],
+        reasoning=row["reasoning"],
+        tool_calls=tool_calls,
+        tool_call_id=row["tool_call_id"],
+        tool_name=row["tool_name"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_event(row: aiosqlite.Row) -> StoredEvent:
+    return StoredEvent(
+        id=row["id"],
+        session_id=row["session_id"],
+        event_type=row["event_type"],
+        payload=json.loads(row["payload_json"]),
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_approval(row: aiosqlite.Row) -> ApprovalRecord:
+    return ApprovalRecord(
+        id=row["id"],
+        session_id=row["session_id"],
+        tool_call_id=row["tool_call_id"],
+        tool_name=row["tool_name"],
+        arguments=json.loads(row["arguments_json"]),
+        preview=json.loads(row["preview_json"]),
+        status=ApprovalStatus(row["status"]),
+        rejection_reason=row["rejection_reason"],
+        checkpoint_id=row["checkpoint_id"],
+        created_at=row["created_at"],
+        resolved_at=row["resolved_at"],
+    )
+
+
+def _row_to_checkpoint(row: aiosqlite.Row) -> CheckpointRecord:
+    return CheckpointRecord(
+        id=row["id"],
+        session_id=row["session_id"],
+        approval_id=row["approval_id"],
+        git_ref=row["git_ref"],
+        commit_sha=row["commit_sha"],
+        tree_sha=row["tree_sha"],
+        reason=row["reason"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_command_log(row: aiosqlite.Row) -> CommandLogRecord:
+    return CommandLogRecord(
+        id=row["id"],
+        session_id=row["session_id"],
+        approval_id=row["approval_id"],
+        command=row["command"],
+        workdir=row["workdir"],
+        status=CommandStatus(row["status"]),
+        exit_code=row["exit_code"],
+        output=row["output"],
+        llm_output_tail=row["llm_output_tail"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+    )
+
+
+class Database:
+    """Persistent async SQLite connection with serialized writes."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    async def connect(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(str(self.db_path))
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        await conn.executescript(SCHEMA_SQL)
+        await conn.commit()
+        self._conn = conn
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not connected.")
+        return self._conn
+
+    # --- Sessions ---
+
+    async def create_session(self, title: str | None = None) -> SessionSummary:
+        session_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        clean_title = (title or "").strip() or "New Session"
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO sessions (id, title, state, plan_markdown, plan_version, error_message, created_at, updated_at)
+                VALUES (?, ?, ?, '', 0, NULL, ?, ?)
+                """,
+                (session_id, clean_title, SessionState.IDLE.value, now, now),
+            )
+            await self.conn.commit()
+        return SessionSummary(
+            id=session_id,
+            title=clean_title,
+            state=SessionState.IDLE,
+            plan_version=0,
+            error_message=None,
+            created_at=now,
+            updated_at=now,
+        )
+
+    async def list_sessions(self) -> list[SessionSummary]:
+        async with self.conn.execute(
+            "SELECT * FROM sessions ORDER BY updated_at DESC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_session_summary(r) for r in rows]
+
+    async def get_session(self, session_id: str) -> SessionDetail | None:
+        async with self.conn.execute(
+            "SELECT * FROM sessions WHERE id = ?", (session_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        messages = await self.list_messages(session_id)
+        pending = await self.get_pending_approval(session_id)
+        latest_event_id = await self.get_latest_event_id(session_id)
+        return SessionDetail(
+            id=row["id"],
+            title=row["title"],
+            state=SessionState(row["state"]),
+            plan_markdown=row["plan_markdown"],
+            plan_version=row["plan_version"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            messages=messages,
+            pending_approval=pending,
+            latest_event_id=latest_event_id,
+        )
+
+    async def update_session_state(
+        self,
+        session_id: str,
+        state: SessionState,
+        error_message: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE sessions
+                SET state = ?, error_message = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (state.value, error_message, now, session_id),
+            )
+            await self.conn.commit()
+
+    async def update_session_title(self, session_id: str, title: str) -> None:
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (title[:120], now, session_id),
+            )
+            await self.conn.commit()
+
+    async def update_session_plan(self, session_id: str, plan_markdown: str) -> tuple[int, str]:
+        now = utc_now_iso()
+        async with self._write_lock:
+            async with self.conn.execute(
+                "SELECT plan_version FROM sessions WHERE id = ?", (session_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                raise KeyError(f"Session not found: {session_id}")
+            new_version = int(row["plan_version"]) + 1
+            await self.conn.execute(
+                """
+                UPDATE sessions
+                SET plan_markdown = ?, plan_version = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (plan_markdown, new_version, now, session_id),
+            )
+            await self.conn.commit()
+        return new_version, now
+
+    async def delete_session(self, session_id: str) -> bool:
+        async with self._write_lock:
+            cur = await self.conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            await self.conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def recover_interrupted_sessions(self) -> list[str]:
+        """Mark active PLANNING/EXECUTING sessions from a previous crash as ERROR."""
+        now = utc_now_iso()
+        msg = "Server restarted while agent task was running."
+        async with self._write_lock:
+            async with self.conn.execute(
+                "SELECT id FROM sessions WHERE state IN (?, ?)",
+                (SessionState.PLANNING.value, SessionState.EXECUTING.value),
+            ) as cur:
+                rows = await cur.fetchall()
+            ids = [str(r["id"]) for r in rows]
+            if ids:
+                await self.conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = ?, error_message = ?, updated_at = ?
+                    WHERE state IN (?, ?)
+                    """,
+                    (
+                        SessionState.ERROR.value,
+                        msg,
+                        now,
+                        SessionState.PLANNING.value,
+                        SessionState.EXECUTING.value,
+                    ),
+                )
+                await self.conn.commit()
+        return ids
+
+    # --- Messages ---
+
+    async def add_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str = "",
+        reasoning: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        tool_call_id: str | None = None,
+        tool_name: str | None = None,
+    ) -> MessageRecord:
+        now = utc_now_iso()
+        tc_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls is not None else None
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO messages (session_id, role, content, reasoning, tool_calls_json, tool_call_id, tool_name, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, role, content, reasoning, tc_json, tool_call_id, tool_name, now),
+            )
+            msg_id = int(cur.lastrowid)
+            await self.conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id)
+            )
+            await self.conn.commit()
+        return MessageRecord(
+            id=msg_id,
+            session_id=session_id,
+            role=role,
+            content=content,
+            reasoning=reasoning,
+            tool_calls=tool_calls,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            created_at=now,
+        )
+
+    async def list_messages(self, session_id: str) -> list[MessageRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,)
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_message(r) for r in rows]
+
+    async def has_tool_result(self, session_id: str, tool_call_id: str) -> bool:
+        async with self.conn.execute(
+            "SELECT 1 FROM messages WHERE session_id = ? AND role = 'tool' AND tool_call_id = ? LIMIT 1",
+            (session_id, tool_call_id),
+        ) as cur:
+            return (await cur.fetchone()) is not None
+
+    # --- Events ---
+
+    async def insert_event(
+        self, session_id: str, event_type: str, payload: dict[str, Any]
+    ) -> StoredEvent:
+        now = utc_now_iso()
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO events (session_id, event_type, payload_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (session_id, event_type, payload_json, now),
+            )
+            event_id = int(cur.lastrowid)
+            await self.conn.commit()
+        return StoredEvent(
+            id=event_id,
+            session_id=session_id,
+            event_type=event_type,
+            payload=payload,
+            created_at=now,
+        )
+
+    async def list_events_after(self, session_id: str, last_event_id: int) -> list[StoredEvent]:
+        async with self.conn.execute(
+            "SELECT * FROM events WHERE session_id = ? AND id > ? ORDER BY id ASC",
+            (session_id, last_event_id),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_event(r) for r in rows]
+
+    async def get_latest_event_id(self, session_id: str) -> int:
+        async with self.conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM events WHERE session_id = ?",
+            (session_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row["max_id"]) if row else 0
+
+    # --- Approvals ---
+
+    async def create_approval(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        preview: dict[str, Any],
+        transition_to_waiting: bool = False,
+    ) -> ApprovalRecord:
+        approval_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO tool_approvals
+                    (id, session_id, tool_call_id, tool_name, arguments_json, preview_json, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    approval_id,
+                    session_id,
+                    tool_call_id,
+                    tool_name,
+                    json.dumps(arguments, ensure_ascii=False),
+                    json.dumps(preview, ensure_ascii=False),
+                    ApprovalStatus.PENDING.value,
+                    now,
+                ),
+            )
+            if transition_to_waiting:
+                await self.conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = ?, error_message = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (SessionState.WAITING_TOOL_APPROVAL.value, now, session_id),
+                )
+            await self.conn.commit()
+        return ApprovalRecord(
+            id=approval_id,
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            preview=preview,
+            status=ApprovalStatus.PENDING,
+            rejection_reason=None,
+            checkpoint_id=None,
+            created_at=now,
+            resolved_at=None,
+        )
+
+    async def get_approval(self, approval_id: str) -> ApprovalRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM tool_approvals WHERE id = ?", (approval_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_approval(row) if row else None
+
+    async def get_pending_approval(self, session_id: str) -> ApprovalRecord | None:
+        async with self.conn.execute(
+            """
+            SELECT * FROM tool_approvals
+            WHERE session_id = ? AND status = ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (session_id, ApprovalStatus.PENDING.value),
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_approval(row) if row else None
+
+    async def list_approvals(
+        self, session_id: str, status: ApprovalStatus | None = None
+    ) -> list[ApprovalRecord]:
+        if status is not None:
+            query = "SELECT * FROM tool_approvals WHERE session_id = ? AND status = ? ORDER BY created_at DESC"
+            params: tuple[Any, ...] = (session_id, status.value)
+        else:
+            query = "SELECT * FROM tool_approvals WHERE session_id = ? ORDER BY created_at DESC"
+            params = (session_id,)
+        async with self.conn.execute(query, params) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_approval(r) for r in rows]
+
+    async def resolve_approval(
+        self,
+        approval_id: str,
+        status: ApprovalStatus,
+        rejection_reason: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> ApprovalRecord | None:
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE tool_approvals
+                SET status = ?, rejection_reason = ?, checkpoint_id = COALESCE(?, checkpoint_id), resolved_at = ?
+                WHERE id = ?
+                """,
+                (status.value, rejection_reason, checkpoint_id, now, approval_id),
+            )
+            await self.conn.commit()
+        return await self.get_approval(approval_id)
+
+    async def set_approval_checkpoint(self, approval_id: str, checkpoint_id: str) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE tool_approvals SET checkpoint_id = ? WHERE id = ?",
+                (checkpoint_id, approval_id),
+            )
+            await self.conn.commit()
+
+    async def cancel_pending_approvals(self, session_id: str) -> list[str]:
+        now = utc_now_iso()
+        async with self._write_lock:
+            async with self.conn.execute(
+                "SELECT id FROM tool_approvals WHERE session_id = ? AND status = ?",
+                (session_id, ApprovalStatus.PENDING.value),
+            ) as cur:
+                rows = await cur.fetchall()
+            ids = [str(r["id"]) for r in rows]
+            if ids:
+                await self.conn.execute(
+                    """
+                    UPDATE tool_approvals
+                    SET status = ?, resolved_at = ?
+                    WHERE session_id = ? AND status = ?
+                    """,
+                    (
+                        ApprovalStatus.CANCELLED.value,
+                        now,
+                        session_id,
+                        ApprovalStatus.PENDING.value,
+                    ),
+                )
+                await self.conn.commit()
+        return ids
+
+    # --- Checkpoints ---
+
+    async def create_checkpoint(
+        self,
+        session_id: str,
+        git_ref: str,
+        commit_sha: str,
+        tree_sha: str,
+        reason: str,
+        approval_id: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> CheckpointRecord:
+        cid = checkpoint_id or str(uuid.uuid4())
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO checkpoints (id, session_id, approval_id, git_ref, commit_sha, tree_sha, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (cid, session_id, approval_id, git_ref, commit_sha, tree_sha, reason, now),
+            )
+            await self.conn.commit()
+        return CheckpointRecord(
+            id=cid,
+            session_id=session_id,
+            approval_id=approval_id,
+            git_ref=git_ref,
+            commit_sha=commit_sha,
+            tree_sha=tree_sha,
+            reason=reason,
+            created_at=now,
+        )
+
+    async def get_checkpoint(self, checkpoint_id: str) -> CheckpointRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM checkpoints WHERE id = ?", (checkpoint_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_checkpoint(row) if row else None
+
+    async def list_checkpoints(self, session_id: str) -> list[CheckpointRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_checkpoint(r) for r in rows]
+
+    # --- Command logs ---
+
+    async def create_command_log(
+        self,
+        session_id: str,
+        command: str,
+        workdir: str,
+        approval_id: str | None = None,
+    ) -> CommandLogRecord:
+        log_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO command_logs
+                    (id, session_id, approval_id, command, workdir, status, exit_code, output, llm_output_tail, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, '', '', ?)
+                """,
+                (log_id, session_id, approval_id, command, workdir, CommandStatus.RUNNING.value, now),
+            )
+            await self.conn.commit()
+        return CommandLogRecord(
+            id=log_id,
+            session_id=session_id,
+            approval_id=approval_id,
+            command=command,
+            workdir=workdir,
+            status=CommandStatus.RUNNING,
+            exit_code=None,
+            output="",
+            llm_output_tail="",
+            started_at=now,
+            finished_at=None,
+        )
+
+    async def update_command_log(
+        self,
+        log_id: str,
+        status: CommandStatus,
+        exit_code: int | None,
+        output: str,
+        llm_output_tail: str,
+    ) -> CommandLogRecord | None:
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE command_logs
+                SET status = ?, exit_code = ?, output = ?, llm_output_tail = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (status.value, exit_code, output, llm_output_tail, now, log_id),
+            )
+            await self.conn.commit()
+        async with self.conn.execute(
+            "SELECT * FROM command_logs WHERE id = ?", (log_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_command_log(row) if row else None
+
+    async def list_command_logs(self, session_id: str) -> list[CommandLogRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM command_logs WHERE session_id = ? ORDER BY started_at DESC",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_command_log(r) for r in rows]
