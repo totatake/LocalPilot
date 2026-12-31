@@ -76,6 +76,7 @@ export interface SessionSummary {
   project_path: string;
   model_name: string;
   plan_model_name: string | null;
+  max_agent_steps?: number | null;
   state: SessionState;
   plan_version: number;
   error_message: string | null;
@@ -169,6 +170,8 @@ export interface SessionDetail {
   project_path: string;
   model_name: string;
   plan_model_name: string | null;
+  max_agent_steps?: number | null;
+  last_active_mode?: "plan" | "execute" | null;
   context_summary: string;
   state: SessionState;
   plan_markdown: string;
@@ -226,6 +229,7 @@ export interface HealthResponse {
   push_enabled: boolean;
   https_enabled?: boolean;
   https_port?: number | null;
+  default_max_agent_steps?: number;
 }
 
 export interface ModelInfo {

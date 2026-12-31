@@ -109,6 +109,7 @@ stateDiagram-v2
     COMPLETED --> ERROR
 
     ERROR --> PLANNING
+    ERROR --> EXECUTING
     ERROR --> IDLE
 ```
 
@@ -120,7 +121,7 @@ stateDiagram-v2
 | `EXECUTING` | `WAITING_TOOL_APPROVAL`, `COMPLETED`, `IDLE`, `ERROR` |
 | `WAITING_TOOL_APPROVAL` | `EXECUTING`, `IDLE`, `ERROR` |
 | `COMPLETED` | `PLANNING`, `ERROR` |
-| `ERROR` | `PLANNING`, `IDLE` |
+| `ERROR` | `PLANNING`, `EXECUTING`, `IDLE` |
 
 ---
 
@@ -169,7 +170,7 @@ sequenceDiagram
 
 ## 4. データモデル（SQLite WAL / 8 テーブル）
 
-`backend/app/db.py` のスキーマ定義に基づきます。起動時に `_run_migrations()` が既存 DB に対する不足カラム（`sessions.project_id`, `project_path`, `model_name`, `plan_model_name`, `context_summary`, `messages.is_compressed`, `command_logs.is_background`, `command_logs.preview_urls_json` 等）とインデックスを安全に追加します。
+`backend/app/db.py` のスキーマ定義に基づきます。起動時に `_run_migrations()` が既存 DB に対する不足カラム（`sessions.project_id`, `project_path`, `model_name`, `plan_model_name`, `max_agent_steps`, `context_summary`, `messages.is_compressed`, `command_logs.is_background`, `command_logs.preview_urls_json` 等）とインデックスを安全に追加します。
 
 ```mermaid
 erDiagram
@@ -189,6 +190,7 @@ erDiagram
         TEXT project_path
         TEXT model_name
         TEXT plan_model_name
+        INTEGER max_agent_steps
         TEXT context_summary
         TEXT state
         TEXT plan_markdown
@@ -281,7 +283,7 @@ erDiagram
 ### ワークスペース・ヘルス・TLS・モデル・STT（`routers/workspace.py`）
 | Method | Path | 概要 |
 | --- | --- | --- |
-| `GET` | `/api/health` | ヘルス状態、`project_base_dir`、`rg_available`、`stt_available`、`push_enabled`、`https_enabled` / `https_port` |
+| `GET` | `/api/health` | ヘルス状態、`project_base_dir`、`rg_available`、`stt_available`、`push_enabled`、`https_enabled` / `https_port`、`default_max_agent_steps` |
 | `GET` | `/api/tls/ca.crt` | 内蔵ローカル CA 公開証明書ダウンロード（秘密鍵混入ガード付き） |
 | `GET` | `/api/models` | Strata `/models` 一覧（未接続時は設定値へフォールバック） |
 | `POST` | `/api/audio/transcribe` | Whisper 互換 STT プロキシ（`STT_BASE_URL` 未設定時は `503`） |
@@ -308,10 +310,12 @@ erDiagram
 ### セッション・承認・SSE（`routers/sessions.py`）
 | Method | Path | 概要 |
 | --- | --- | --- |
-| `POST` | `/api/sessions` | 新規セッション作成（`project_id` 省略時は既定/先頭プロジェクト） |
+| `POST` | `/api/sessions` | 新規セッション作成（`project_id` 省略時は既定/先頭プロジェクト、任意 `max_agent_steps`） |
 | `GET` | `/api/sessions` | セッション一覧（`?project_id=` 絞り込み、稼働状態付与） |
-| `GET` | `/api/sessions/{session_id}` | セッション詳細（メッセージ・計画・保留承認等） |
+| `GET` | `/api/sessions/{session_id}` | セッション詳細（メッセージ・計画・保留承認・`last_active_mode`・`max_agent_steps` 等） |
 | `PATCH` | `/api/sessions/{session_id}/models` | Execute 用 / Plan 用モデル動的切替 |
+| `PATCH` | `/api/sessions/{session_id}/settings` | セッション単位の `max_agent_steps` 更新（`0` で既定値へリセット） |
+| `POST` | `/api/sessions/{session_id}/resume` | `ERROR` 状態から直前モード（`EXECUTING` / `PLANNING`）で再開（`202`、未完了 `tool_calls` 補完付き） |
 | `GET` | `/api/sessions/{session_id}/context` | コンテキスト統計・圧縮要約確認 |
 | `POST` | `/api/sessions/{session_id}/compress` | コンテキスト手動圧縮（実行中は `409`） |
 | `DELETE` | `/api/sessions/{session_id}` | セッション削除（実行中ならキャンセル後） |

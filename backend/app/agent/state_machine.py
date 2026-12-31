@@ -37,7 +37,7 @@ ALLOWED_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
         }
     ),
     SessionState.COMPLETED: frozenset({SessionState.PLANNING, SessionState.ERROR}),
-    SessionState.ERROR: frozenset({SessionState.PLANNING, SessionState.IDLE}),
+    SessionState.ERROR: frozenset({SessionState.PLANNING, SessionState.EXECUTING, SessionState.IDLE}),
 }
 
 

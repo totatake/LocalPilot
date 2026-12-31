@@ -266,6 +266,94 @@ class SessionManager:
             session_id, "execute", self._run_agent_loop(session_id, mode="execute")
         )
 
+    def _session_max_steps(self, session: SessionDetail) -> int:
+        if session.max_agent_steps is not None and session.max_agent_steps > 0:
+            return session.max_agent_steps
+        return max(1, self.settings.max_agent_steps)
+
+    async def resume_session(
+        self,
+        session_id: str,
+        *,
+        mode: Literal["auto", "execute", "plan"] = "auto",
+        max_steps: int | None = None,
+        prompt: str | None = None,
+    ) -> dict[str, Any]:
+        session = await self.db.get_session(session_id)
+        if session is None:
+            raise NotFoundError(f"Session not found: {session_id}")
+
+        if session.state != SessionState.ERROR or self.is_running(session_id):
+            raise ConflictError(
+                f"Session can only be resumed from ERROR state (current: {session.state.value})."
+            )
+
+        target_mode: Literal["plan", "execute"]
+        if mode == "auto":
+            target_mode = (
+                "execute"
+                if (session.last_active_mode == "execute" and bool(session.plan_markdown.strip()))
+                else "plan"
+            )
+        elif mode == "execute":
+            if not session.plan_markdown.strip():
+                raise ConflictError(
+                    "Cannot resume in Execute mode without an implementation plan."
+                )
+            target_mode = "execute"
+        else:
+            target_mode = "plan"
+
+        # Repair dangling assistant tool_calls after the last user message so OpenAI API stays valid
+        for m in reversed(session.messages):
+            if m.role == "user":
+                break
+            if m.role == "assistant" and m.tool_calls:
+                for tc in m.tool_calls:
+                    tc_id = str(tc.get("id", "")).strip()
+                    if tc_id and not await self.db.has_tool_result(session_id, tc_id):
+                        fn = tc.get("function") or {}
+                        fn_name = str(fn.get("name", "tool"))
+                        await self._emit_tool_result(
+                            session_id,
+                            tc_id,
+                            fn_name,
+                            "Interrupted before tool completed; resuming session.",
+                        )
+
+        cleaned_prompt = (prompt or "").strip()
+        if not cleaned_prompt:
+            cleaned_prompt = (
+                "Continue executing the remaining tasks in implementation_plan.md from where you left off."
+                if target_mode == "execute"
+                else "Continue investigating and updating implementation_plan.md from where you left off."
+            )
+
+        msg = await self.db.add_message(session_id, role="user", content=cleaned_prompt)
+        await self.event_bus.publish(
+            session_id, "message_created", {"message": msg.model_dump()}
+        )
+
+        next_state = (
+            SessionState.EXECUTING if target_mode == "execute" else SessionState.PLANNING
+        )
+        await self._transition(session_id, next_state, error_message=None)
+
+        effective_steps = (
+            max_steps if (max_steps is not None and max_steps > 0) else self._session_max_steps(session)
+        )
+        self._spawn_task(
+            session_id,
+            target_mode,
+            self._run_agent_loop(session_id, mode=target_mode, max_steps=max_steps),
+        )
+        return {
+            "accepted": True,
+            "mode": target_mode,
+            "state": next_state.value,
+            "max_steps": effective_steps,
+        }
+
     async def decide_approval(
         self,
         session_id: str,
@@ -801,14 +889,27 @@ class SessionManager:
                 )
 
     async def _run_agent_loop(
-        self, session_id: str, mode: Literal["plan", "execute"]
+        self,
+        session_id: str,
+        mode: Literal["plan", "execute"],
+        max_steps: int | None = None,
     ) -> None:
         tools = get_tools_for_mode(mode)
         try:
-            for _step in range(self.settings.max_agent_steps):
+            step = 0
+            last_limit = max(1, self.settings.max_agent_steps)
+            while True:
                 session = await self.db.get_session(session_id)
                 if session is None:
                     return
+                last_limit = (
+                    max_steps
+                    if (max_steps is not None and max_steps > 0)
+                    else self._session_max_steps(session)
+                )
+                if step >= last_limit:
+                    break
+                step += 1
                 model_name = self._session_model(session, mode)
                 try:
                     await self.compressor.compress(
@@ -873,7 +974,7 @@ class SessionManager:
                 await self._process_tool_calls(session_id, mode, response.tool_calls)
 
             raise RuntimeError(
-                f"Exceeded maximum agent steps ({self.settings.max_agent_steps})."
+                f"Exceeded maximum agent steps ({last_limit})."
             )
 
         except asyncio.CancelledError:

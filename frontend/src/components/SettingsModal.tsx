@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   Cpu,
+  Gauge,
   Minimize2,
   RefreshCw,
   Send,
@@ -30,6 +31,8 @@ interface SettingsModalProps {
   sessionId: string | null;
   currentModel: string;
   currentPlanModel: string | null;
+  currentMaxSteps: number | null;
+  defaultMaxAgentSteps: number;
   modelsInfo: ModelsListResponse | null;
   contextStats: ContextStatsResponse | null;
   pushConfig: PushConfigResponse | null;
@@ -38,6 +41,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onRefreshModels: () => Promise<void>;
   onSaveModels: (modelName: string, planModelName: string) => Promise<void>;
+  onSaveMaxSteps: (maxSteps: number) => Promise<void>;
   onRefreshContext: () => Promise<void>;
   onCompressContext: () => Promise<void>;
   onSubscribePush: (sub: PushSubscriptionJSON) => Promise<void>;
@@ -52,6 +56,8 @@ export function SettingsModal({
   sessionId,
   currentModel,
   currentPlanModel,
+  currentMaxSteps,
+  defaultMaxAgentSteps,
   modelsInfo,
   contextStats,
   pushConfig,
@@ -60,6 +66,7 @@ export function SettingsModal({
   onClose,
   onRefreshModels,
   onSaveModels,
+  onSaveMaxSteps,
   onRefreshContext,
   onCompressContext,
   onSubscribePush,
@@ -70,6 +77,9 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [execModel, setExecModel] = useState(currentModel);
   const [planModel, setPlanModel] = useState(currentPlanModel ?? "");
+  const [maxStepsInput, setMaxStepsInput] = useState(
+    currentMaxSteps !== null ? String(currentMaxSteps) : ""
+  );
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
 
@@ -77,6 +87,10 @@ export function SettingsModal({
     setExecModel(currentModel);
     setPlanModel(currentPlanModel ?? "");
   }, [currentModel, currentPlanModel, open]);
+
+  useEffect(() => {
+    setMaxStepsInput(currentMaxSteps !== null ? String(currentMaxSteps) : "");
+  }, [currentMaxSteps, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -109,6 +123,20 @@ export function SettingsModal({
     } finally {
       setLoadingModels(false);
     }
+  };
+
+  const handleSaveMaxStepsClick = async () => {
+    const trimmed = maxStepsInput.trim();
+    if (!trimmed) {
+      await onSaveMaxSteps(0);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
+      onToast("最大ステップ数は 1〜500 の整数（または空欄＝既定値）で指定してください。");
+      return;
+    }
+    await onSaveMaxSteps(parsed);
   };
 
   const handleEnablePush = async () => {
@@ -160,7 +188,7 @@ export function SettingsModal({
     <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true">
       <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-header">
-          <span className="drawer-title">設定（モデル・圧縮・通知）</span>
+          <span className="drawer-title">設定（モデル・上限・圧縮・通知）</span>
           <button
             type="button"
             className="icon-btn compact"
@@ -239,7 +267,71 @@ export function SettingsModal({
             </button>
           </section>
 
-          {/* 2. Context Auto-Compression */}
+          {/* 2. Agent Execution Limit (Max Steps) */}
+          <section className="settings-card">
+            <div className="settings-card-header">
+              <span className="settings-title">
+                <Gauge size={15} />
+                <span>エージェント実行上限（最大ステップ数）</span>
+              </span>
+              <span className="meta-pill">
+                実効: {currentMaxSteps ?? defaultMaxAgentSteps}
+              </span>
+            </div>
+
+            <p className="settings-hint">
+              1 回の実行ループで許容するツール呼び出し回数（空欄＝サーバー既定値{" "}
+              <strong>{defaultMaxAgentSteps}</strong>）。
+            </p>
+
+            <label className="field-label">
+              <span>最大ステップ数（1〜500 / 空欄＝既定値）</span>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                step={1}
+                className="text-input"
+                value={maxStepsInput}
+                onChange={(e) => setMaxStepsInput(e.target.value)}
+                placeholder={`既定: ${defaultMaxAgentSteps}`}
+                disabled={busy || !sessionId}
+              />
+            </label>
+
+            <div className="preset-chips">
+              {[30, 80, 150].map((val) => (
+                <button
+                  key={val}
+                  type="button"
+                  className="preset-chip"
+                  disabled={busy || !sessionId}
+                  onClick={() => setMaxStepsInput(String(val))}
+                >
+                  {val}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="preset-chip"
+                disabled={busy || !sessionId}
+                onClick={() => setMaxStepsInput("")}
+              >
+                既定
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-sm btn-primary full-width"
+              disabled={busy || !sessionId}
+              onClick={() => void handleSaveMaxStepsClick()}
+            >
+              このセッションに適用
+            </button>
+          </section>
+
+          {/* 3. Context Auto-Compression */}
           <section className="settings-card">
             <div className="settings-card-header">
               <span className="settings-title">

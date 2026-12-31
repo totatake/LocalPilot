@@ -96,6 +96,7 @@ async def health(request: Request) -> HealthResponse:
         push_enabled=bool(push_service and push_service.enabled),
         https_enabled=settings.is_https_configured,
         https_port=settings.https_port if settings.is_https_configured else None,
+        default_max_agent_steps=settings.max_agent_steps,
     )
 
 

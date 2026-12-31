@@ -7,7 +7,9 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Play,
   Send,
+  SlidersHorizontal,
   Wrench,
 } from "lucide-react";
 import { useVoiceInput } from "../hooks/useVoiceInput";
@@ -37,8 +39,11 @@ interface ChatTabProps {
   voiceLang: string;
   sttAvailable: boolean;
   hasProjects?: boolean;
+  canResumeExecute?: boolean;
+  effectiveMaxSteps?: number;
   busy: boolean;
   onSendMessage: (content: string) => Promise<void>;
+  onResumeSession?: (mode: "auto" | "execute" | "plan") => Promise<void>;
   onDecideApproval: (
     approvalId: string,
     decision: "approve" | "reject",
@@ -49,6 +54,7 @@ interface ChatTabProps {
   onToast: (msg: string) => void;
   onOpenPlanTab: () => void;
   onOpenWorkspaceDrawer?: () => void;
+  onOpenSettings?: () => void;
 }
 
 export function ChatTab({
@@ -62,14 +68,18 @@ export function ChatTab({
   voiceLang,
   sttAvailable,
   hasProjects = true,
+  canResumeExecute = false,
+  effectiveMaxSteps = 80,
   busy,
   onSendMessage,
+  onResumeSession,
   onDecideApproval,
   onStopPreview,
   onCopyUrl,
   onToast,
   onOpenPlanTab,
   onOpenWorkspaceDrawer,
+  onOpenSettings,
 }: ChatTabProps) {
   const [input, setInput] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -290,10 +300,53 @@ export function ChatTab({
           </button>
         )}
 
-        {state === "ERROR" && errorMessage && (
+        {state === "ERROR" && (
           <div className="error-banner" role="alert">
-            <AlertCircle size={16} />
-            <span>{errorMessage}</span>
+            <div className="error-banner-row">
+              <AlertCircle size={16} />
+              <span>{errorMessage || "エラーが発生しました。"}</span>
+            </div>
+            {(onResumeSession ||
+              (onOpenSettings &&
+                Boolean(
+                  errorMessage &&
+                    errorMessage.includes("Exceeded maximum agent steps")
+                ))) && (
+              <div className="error-banner-actions">
+                {onResumeSession && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={busy}
+                    onClick={() =>
+                      void onResumeSession(canResumeExecute ? "execute" : "plan")
+                    }
+                  >
+                    <Play size={14} />
+                    <span>
+                      {canResumeExecute
+                        ? "続きを実行（Execute 再開）"
+                        : "調査・計画を再開（Plan 再開）"}
+                    </span>
+                  </button>
+                )}
+                {onOpenSettings &&
+                  Boolean(
+                    errorMessage &&
+                      errorMessage.includes("Exceeded maximum agent steps")
+                  ) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={busy}
+                      onClick={onOpenSettings}
+                    >
+                      <SlidersHorizontal size={13} />
+                      <span>上限を変更 ({effectiveMaxSteps})</span>
+                    </button>
+                  )}
+              </div>
+            )}
           </div>
         )}
 

@@ -25,6 +25,8 @@ LocalPilot は、自宅 PC 上で稼働するローカル LLM（Strata 等の Op
 - セッションごとに 7 状態（`IDLE` / `PLANNING` / `WAITING_PLAN_APPROVAL` / `EXECUTING` / `WAITING_TOOL_APPROVAL` / `COMPLETED` / `ERROR`）を管理し、SQLite（WAL モード）へ永続化する。
 - 不正な状態遷移はステートマシンで拒否する。
 - サーバー再起動時は、実行途中で中断されたセッションを安全に整合・復元できるようにする。
+- `ERROR` 状態（`MAX_AGENT_STEPS` 到達等）から、計画承認をやり直さず直前のモード（`EXECUTING` / `PLANNING`）でワンタップ再開できる（`POST /api/sessions/{session_id}/resume`）。未完了のツール呼び出しが残る場合は再開時に補完結果を自動挿入する。
+- `MAX_AGENT_STEPS`（既定 `80`）はセッション単位で設定・既定値リセットが可能とする（`PATCH /api/sessions/{session_id}/settings`）。
 
 ### FR-02: Plan / Execute モード分離と基本ツール
 - **Plan モード**は読み取り専用ツール（`list_files` / `grep_search` / `read_file`）と `update_plan` のみ利用可能とし、計画書（Markdown）を作成して `WAITING_PLAN_APPROVAL` で停止する。
@@ -58,7 +60,7 @@ LocalPilot は、自宅 PC 上で稼働するローカル LLM（Strata 等の Op
 - `[Diff]` タブは `highlight.js` によるシンタックスハイライト、デュアル行番号ガター、ハンク折りたたみ、折り返し切替に対応する。
 - 仮想キーボード表示時に下部入力欄が隠れないよう、`interactive-widget=resizes-content` および `visualViewport` 追従でレイアウト調整する。
 - `WorkspaceDrawer` からプロジェクト・並列セッションの切替・停止・新規作成・削除を行う。
-- `SettingsModal` からモデル切替、コンテキスト圧縮確認・手動圧縮、Web Push 通知設定を行える。
+- `SettingsModal` からモデル切替、最大ステップ数設定、コンテキスト圧縮確認・手動圧縮、Web Push 通知設定を行える。
 
 ### FR-07: 複数プロジェクト管理と安全なディレクトリ削除
 - `PROJECT_BASE_DIR` 配下をワークスペースルートとし、未登録（0 件）でも正常起動する。

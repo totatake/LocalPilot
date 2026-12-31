@@ -138,6 +138,7 @@ Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000"
   - **Approve**: チェックポイント作成後に実行します。
   - **Reject**: 任意で差し戻し理由を入力して LLM に修正を促せます。
 - 開発サーバーが `background: true` で起動すると、ライブプレビューカード（「プレビューを開く」「URL コピー」「停止」）が表示されます。アクセス中のホスト名（LAN IP / Tailscale ホスト名）を自動で優先して開きます。
+- ステップ上限などで `ERROR` 停止したときは、エラーバナー上の **「続きを実行（Execute 再開）」**（Plan 中に止まった場合は **「調査・計画を再開（Plan 再開）」**）で、計画承認をやり直さずワンタップで再開できます。ステップ上限超過時は **「上限を変更」** ボタンから設定モーダルを開けます。
 
 ### `[Plan / Tasks]` タブ
 - エージェントが作成した `implementation_plan.md` の内容を確認できます。
@@ -153,6 +154,7 @@ Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000"
 
 ### 設定モーダル（ヘッダー右）
 - **モデル動的切り替え**: Strata の `/models` から取得した一覧で Execute 用 / Plan 用モデルをセッション単位に切替。
+- **エージェント実行上限（最大ステップ数）**: 1 回の実行ループで許容するツール呼び出し回数（既定 `80`、1〜500）をセッション単位に変更・既定値リセット可能。プリセット（`30` / `80` / `150` / `既定`）も利用できます。
 - **コンテキスト圧縮**: 推定文字数・要約内容の確認と **「今すぐ圧縮」** 実行。
 - **Web Push 通知**: **「通知を有効にする」** → **「テスト通知を送信」**（HTTPS 必須）。
 
@@ -223,5 +225,6 @@ Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000"
 | Chrome で「このアプリはインストールできません」 / アドレスバーが消えない | 平文 HTTP や `chrome://flags/#unsafely-treat-insecure-origin-as-secure` では WebAPK スタンドアロン起動にならない。`./localpilot tls init <PC固定IP>` または `./localpilot tailscale on` の `https://` URL を使う。 |
 | PWA 名・アイコンを変更しても反映されない | Android の WebAPK キャッシュ仕様のため、一度アンインストールしてから再インストールする。 |
 | PC の固定 IP を変更した | `./localpilot tls init <新IP>` を再実行してサーバー証明書を更新し、`./localpilot restart`（CA 自体は再利用されるためスマホ側への証明書再登録は不要）。 |
+| `Exceeded maximum agent steps (...)` で停止 | 既存ファイルや履歴は保持されています。エラーバナーの **「続きを実行（Execute 再開）」** でそのまま再開できます。恒常的に増やす場合は設定モーダルの「エージェント実行上限（最大ステップ数）」または `.env` の `MAX_AGENT_STEPS`（既定 `80`）を変更してください。 |
 | フォルダ削除で `409` が出る | 対象ディレクトリで実行中セッションまたはバックグラウンドプレビューが稼働中。停止してから再実行する。 |
 | 不要な LAN HTTPS を戻したい | `./localpilot tls off` を実行し、管理者 PowerShell で `Remove-NetFirewallRule -DisplayName "LocalPilot HTTPS (TCP 8443)"` と `Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8443"` を実行する。 |

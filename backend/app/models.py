@@ -74,10 +74,17 @@ class CreateSessionRequest(BaseModel):
     project_path: str | None = Field(default=None, max_length=1024)
     model_name: str | None = Field(default=None, max_length=200)
     plan_model_name: str | None = Field(default=None, max_length=200)
+    max_agent_steps: int | None = Field(default=None, ge=1, le=500)
 
 
 class SendMessageRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=20000)
+
+
+class ResumeSessionRequest(BaseModel):
+    mode: Literal["auto", "execute", "plan"] = Field(default="auto")
+    max_steps: int | None = Field(default=None, ge=1, le=500)
+    prompt: str | None = Field(default=None, max_length=4000)
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -88,6 +95,10 @@ class ApprovalDecisionRequest(BaseModel):
 class UpdateSessionModelsRequest(BaseModel):
     model_name: str | None = Field(default=None, max_length=200)
     plan_model_name: str | None = Field(default=None, max_length=200)
+
+
+class UpdateSessionSettingsRequest(BaseModel):
+    max_agent_steps: int | None = Field(default=None, ge=0, le=500)
 
 
 class ModelInfo(BaseModel):
@@ -208,6 +219,7 @@ class SessionSummary(BaseModel):
     project_path: str = ""
     model_name: str = ""
     plan_model_name: str | None = None
+    max_agent_steps: int | None = None
     state: SessionState
     plan_version: int
     error_message: str | None = None
@@ -287,6 +299,8 @@ class SessionDetail(BaseModel):
     project_path: str = ""
     model_name: str = ""
     plan_model_name: str | None = None
+    max_agent_steps: int | None = None
+    last_active_mode: Literal["plan", "execute"] | None = None
     context_summary: str = ""
     state: SessionState
     plan_markdown: str
@@ -352,3 +366,4 @@ class HealthResponse(BaseModel):
     push_enabled: bool = False
     https_enabled: bool = False
     https_port: int | None = None
+    default_max_agent_steps: int = 80

@@ -17,10 +17,12 @@ from app.models import (
     ContextStatsResponse,
     CreateSessionRequest,
     PlanResponse,
+    ResumeSessionRequest,
     SendMessageRequest,
     SessionDetail,
     SessionSummary,
     UpdateSessionModelsRequest,
+    UpdateSessionSettingsRequest,
 )
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
@@ -64,12 +66,14 @@ async def create_session(request: Request, body: CreateSessionRequest | None = N
         if body and body.plan_model_name
         else (settings.llm_plan_model.strip() or None)
     )
+    max_agent_steps = body.max_agent_steps if body and body.max_agent_steps else None
     return await db.create_session(
         title=title,
         project_id=project.id,
         project_path=project.path,
         model_name=model_name,
         plan_model_name=plan_model_name,
+        max_agent_steps=max_agent_steps,
     )
 
 
@@ -131,6 +135,52 @@ async def update_session_models(
         },
     )
     return updated
+
+
+@router.patch("/{session_id}/settings", response_model=SessionDetail)
+async def update_session_settings(
+    request: Request, session_id: str, body: UpdateSessionSettingsRequest
+) -> SessionDetail:
+    db, event_bus, _ = _get_deps(request)
+    existing = await db.get_session(session_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    clear_steps = body.max_agent_steps == 0
+    updated = await db.update_session_settings(
+        session_id,
+        max_agent_steps=(None if clear_steps else body.max_agent_steps),
+        clear_max_agent_steps=clear_steps,
+    )
+    assert updated is not None
+    await event_bus.publish(
+        session_id,
+        "session_updated",
+        {"max_agent_steps": updated.max_agent_steps},
+    )
+    return updated
+
+
+@router.post("/{session_id}/resume", status_code=status.HTTP_202_ACCEPTED)
+async def resume_session(
+    request: Request,
+    session_id: str,
+    body: ResumeSessionRequest | None = None,
+) -> dict:
+    _, _, agent_manager = _get_deps(request)
+    try:
+        return await agent_manager.resume_session(
+            session_id,
+            mode=(body.mode if body else "auto"),
+            max_steps=(body.max_steps if body else None),
+            prompt=(body.prompt if body else None),
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/{session_id}/context", response_model=ContextStatsResponse)

@@ -152,6 +152,35 @@ export const api = {
       }
     ),
 
+  updateSessionSettings: (sessionId: string, maxAgentSteps: number) =>
+    requestJson<SessionDetail>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/settings`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          max_agent_steps: maxAgentSteps,
+        }),
+      }
+    ),
+
+  resumeSession: (
+    sessionId: string,
+    opts?: { mode?: "auto" | "execute" | "plan"; maxSteps?: number; prompt?: string }
+  ) =>
+    requestJson<{
+      accepted: boolean;
+      mode: "plan" | "execute";
+      state: string;
+      max_steps: number;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({
+        mode: opts?.mode ?? "auto",
+        ...(opts?.maxSteps !== undefined ? { max_steps: opts.maxSteps } : {}),
+        ...(opts?.prompt !== undefined ? { prompt: opts.prompt } : {}),
+      }),
+    }),
+
   getContextStats: (sessionId: string) =>
     requestJson<ContextStatsResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/context`

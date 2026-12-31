@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     llm_timeout_sec: float = Field(default=180.0)
     command_timeout_sec: float = Field(default=60.0)
     command_output_tail_lines: int = Field(default=100)
-    max_agent_steps: int = Field(default=30)
+    max_agent_steps: int = Field(default=80)
 
     # Optional override for built frontend directory
     frontend_dist_dir: str = Field(default=str(_REPO_ROOT / "frontend" / "dist"))

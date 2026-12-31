@@ -7,7 +7,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import aiosqlite
 
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     project_path TEXT NOT NULL DEFAULT '',
     model_name TEXT NOT NULL DEFAULT '',
     plan_model_name TEXT,
+    max_agent_steps INTEGER,
     context_summary TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL,
     plan_markdown TEXT NOT NULL DEFAULT '',
@@ -152,6 +153,7 @@ async def _run_migrations(conn: aiosqlite.Connection) -> None:
         ("project_path", "TEXT NOT NULL DEFAULT ''"),
         ("model_name", "TEXT NOT NULL DEFAULT ''"),
         ("plan_model_name", "TEXT"),
+        ("max_agent_steps", "INTEGER"),
         ("context_summary", "TEXT NOT NULL DEFAULT ''"),
     ]
     for col_name, col_def in session_additions:
@@ -204,6 +206,7 @@ def _row_to_session_summary(row: aiosqlite.Row) -> SessionSummary:
         project_path=row["project_path"],
         model_name=row["model_name"],
         plan_model_name=row["plan_model_name"],
+        max_agent_steps=row["max_agent_steps"],
         state=SessionState(row["state"]),
         plan_version=row["plan_version"],
         error_message=row["error_message"],
@@ -474,6 +477,7 @@ class Database:
         project_path: str = "",
         model_name: str = "",
         plan_model_name: str | None = None,
+        max_agent_steps: int | None = None,
     ) -> SessionSummary:
         session_id = str(uuid.uuid4())
         now = utc_now_iso()
@@ -482,12 +486,15 @@ class Database:
         clean_project_path = (project_path or "").strip()
         clean_model_name = (model_name or "").strip()
         clean_plan_model = (plan_model_name or "").strip() or None
+        clean_max_steps = (
+            max_agent_steps if (max_agent_steps is not None and max_agent_steps > 0) else None
+        )
         async with self._write_lock:
             await self.conn.execute(
                 """
                 INSERT INTO sessions
-                    (id, title, project_id, project_path, model_name, plan_model_name, context_summary, state, plan_markdown, plan_version, error_message, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, '', ?, '', 0, NULL, ?, ?)
+                    (id, title, project_id, project_path, model_name, plan_model_name, max_agent_steps, context_summary, state, plan_markdown, plan_version, error_message, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, '', 0, NULL, ?, ?)
                 """,
                 (
                     session_id,
@@ -496,6 +503,7 @@ class Database:
                     clean_project_path,
                     clean_model_name,
                     clean_plan_model,
+                    clean_max_steps,
                     SessionState.IDLE.value,
                     now,
                     now,
@@ -509,6 +517,7 @@ class Database:
             project_path=clean_project_path,
             model_name=clean_model_name,
             plan_model_name=clean_plan_model,
+            max_agent_steps=clean_max_steps,
             state=SessionState.IDLE,
             plan_version=0,
             error_message=None,
@@ -527,6 +536,51 @@ class Database:
             rows = await cur.fetchall()
         return [_row_to_session_summary(r) for r in rows]
 
+    async def get_last_active_mode(
+        self,
+        session_id: str,
+        *,
+        messages: list[MessageRecord] | None = None,
+        plan_markdown: str = "",
+    ) -> Literal["plan", "execute"] | None:
+        async with self.conn.execute(
+            """
+            SELECT payload_json FROM events
+            WHERE session_id = ? AND type = 'state_changed'
+            ORDER BY id DESC LIMIT 20
+            """,
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            from_state = payload.get("from_state")
+            cur_state = payload.get("state")
+            if from_state in ("EXECUTING", "WAITING_TOOL_APPROVAL") or cur_state in (
+                "EXECUTING",
+                "WAITING_TOOL_APPROVAL",
+            ):
+                return "execute"
+            if from_state in ("PLANNING", "WAITING_PLAN_APPROVAL") or cur_state in (
+                "PLANNING",
+                "WAITING_PLAN_APPROVAL",
+            ):
+                return "plan"
+
+        if messages is not None:
+            if plan_markdown.strip() and any(
+                (m.role == "user" and m.content.startswith("Plan approved."))
+                or (m.role == "tool" and m.tool_name in ("edit_file", "run_command"))
+                for m in messages
+            ):
+                return "execute"
+            if messages:
+                return "plan"
+        return None
+
     async def get_session(self, session_id: str) -> SessionDetail | None:
         async with self.conn.execute(
             "SELECT * FROM sessions WHERE id = ?", (session_id,)
@@ -537,6 +591,11 @@ class Database:
         messages = await self.list_messages(session_id)
         pending = await self.get_pending_approval(session_id)
         latest_event_id = await self.get_latest_event_id(session_id)
+        last_active_mode = await self.get_last_active_mode(
+            session_id,
+            messages=messages,
+            plan_markdown=row["plan_markdown"],
+        )
         return SessionDetail(
             id=row["id"],
             title=row["title"],
@@ -544,6 +603,8 @@ class Database:
             project_path=row["project_path"],
             model_name=row["model_name"],
             plan_model_name=row["plan_model_name"],
+            max_agent_steps=row["max_agent_steps"],
+            last_active_mode=last_active_mode,
             context_summary=row["context_summary"],
             state=SessionState(row["state"]),
             plan_markdown=row["plan_markdown"],
@@ -598,6 +659,28 @@ class Database:
                 await self.conn.execute(
                     "UPDATE sessions SET plan_model_name = ?, updated_at = ? WHERE id = ?",
                     (plan_model_name.strip() or None, now, session_id),
+                )
+            await self.conn.commit()
+        return await self.get_session(session_id)
+
+    async def update_session_settings(
+        self,
+        session_id: str,
+        *,
+        max_agent_steps: int | None = None,
+        clear_max_agent_steps: bool = False,
+    ) -> SessionDetail | None:
+        now = utc_now_iso()
+        async with self._write_lock:
+            if clear_max_agent_steps:
+                await self.conn.execute(
+                    "UPDATE sessions SET max_agent_steps = NULL, updated_at = ? WHERE id = ?",
+                    (now, session_id),
+                )
+            elif max_agent_steps is not None:
+                await self.conn.execute(
+                    "UPDATE sessions SET max_agent_steps = ?, updated_at = ? WHERE id = ?",
+                    (max_agent_steps, now, session_id),
                 )
             await self.conn.commit()
         return await self.get_session(session_id)

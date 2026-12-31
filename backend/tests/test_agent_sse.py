@@ -379,6 +379,7 @@ async def test_db_migration_from_legacy_schema(tmp_path: Path) -> None:
         assert s.project_path == ""
         assert s.model_name == ""
         assert s.plan_model_name is None
+        assert s.max_agent_steps is None
         assert s.context_summary == ""
         assert s.messages[0].is_compressed is False
 
@@ -525,3 +526,163 @@ async def test_parallel_sessions_per_session_models_and_context_compression(
             assert any("Summary of earlier work." in c for c in contents)
             assert not any("OLD_VERBOSE_MSG" in c for c in contents)
             assert any("RECENT_MSG" in c for c in contents)
+
+
+async def test_max_agent_steps_resume_execute_and_per_session_limit(
+    make_settings, target_repo: Path
+) -> None:
+    from app.llm_client import LLMResponse, LLMToolCall
+
+    class _StepResumeFakeLLM:
+        def __init__(self) -> None:
+            self.exec_calls = 0
+
+        async def complete(
+            self,
+            messages,
+            tools,
+            *,
+            model=None,
+            on_content_delta=None,
+            on_reasoning_delta=None,
+        ) -> LLMResponse:
+            sys_prompt = str(messages[0].get("content", ""))
+            is_plan = "PLAN MODE (read-only)" in sys_prompt
+            if is_plan:
+                has_plan_tool = any(
+                    m.get("role") == "tool" and m.get("name") == "update_plan"
+                    for m in messages
+                )
+                if not has_plan_tool:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=[
+                            LLMToolCall(
+                                id="tc-plan-1",
+                                name="update_plan",
+                                arguments='{"content":"# Plan\\n- [ ] Step 1"}',
+                            )
+                        ],
+                    )
+                return LLMResponse(content="Plan ready.", tool_calls=[])
+
+            self.exec_calls += 1
+            if self.exec_calls <= 3:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        LLMToolCall(
+                            id=f"tc-exec-{self.exec_calls}",
+                            name="list_files",
+                            arguments='{"path":"."}',
+                        )
+                    ],
+                )
+            return LLMResponse(content="All tasks finished.", tool_calls=[])
+
+    settings = make_settings(max_agent_steps=2)
+    app = create_app(settings=settings, llm_client=_StepResumeFakeLLM())
+
+    async with LifespanManager(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            health = (await client.get("/api/health")).json()
+            assert health["default_max_agent_steps"] == 2
+
+            sess = (await client.post("/api/sessions", json={"title": "Step limit"})).json()
+            sid = sess["id"]
+
+            # Plan -> WAITING_PLAN_APPROVAL
+            assert (
+                await client.post(
+                    f"/api/sessions/{sid}/messages", json={"content": "Do many steps"}
+                )
+            ).status_code == 202
+            await _wait_for_state(client, sid, "WAITING_PLAN_APPROVAL")
+
+            # Approve -> Execute hits max_agent_steps=2 -> ERROR
+            assert (await client.post(f"/api/sessions/{sid}/plan/approve")).status_code == 202
+            detail_err = await _wait_for_state(client, sid, "ERROR")
+            assert "Exceeded maximum agent steps (2)." in (detail_err["error_message"] or "")
+            assert detail_err["last_active_mode"] == "execute"
+
+            # Raise per-session max_agent_steps via PATCH /settings
+            latest_ev_before = detail_err["latest_event_id"]
+            patched = await client.patch(
+                f"/api/sessions/{sid}/settings", json={"max_agent_steps": 5}
+            )
+            assert patched.status_code == 200
+            assert patched.json()["max_agent_steps"] == 5
+
+            events_after = await app.state.db.list_events_after(sid, latest_ev_before)
+            assert any(
+                e.type == "session_updated" and e.payload.get("max_agent_steps") == 5
+                for e in events_after
+            )
+
+            # Resume auto -> executes directly without going back to Plan -> COMPLETED
+            res_exec = await client.post(
+                f"/api/sessions/{sid}/resume", json={"mode": "auto"}
+            )
+            assert res_exec.status_code == 202
+            res_data = res_exec.json()
+            assert res_data["mode"] == "execute"
+            assert res_data["state"] == "EXECUTING"
+            assert res_data["max_steps"] == 5
+
+            done = await _wait_for_state(client, sid, "COMPLETED")
+            assert done["error_message"] is None
+
+            # Reset per-session max_agent_steps back to server default with 0
+            reset = await client.patch(
+                f"/api/sessions/{sid}/settings", json={"max_agent_steps": 0}
+            )
+            assert reset.status_code == 200
+            assert reset.json()["max_agent_steps"] is None
+
+            # Session without plan_markdown rejects mode="execute" with 409
+            s2 = (await client.post("/api/sessions", json={"title": "No plan"})).json()
+            s2_id = s2["id"]
+            db: Database = app.state.db
+            await db.update_session_state(s2_id, SessionState.ERROR, error_message="boom")
+            r_no_plan = await client.post(
+                f"/api/sessions/{s2_id}/resume", json={"mode": "execute"}
+            )
+            assert r_no_plan.status_code == 409
+
+            # Dangling assistant tool_call after PLANNING ERROR is repaired on auto resume
+            await db.add_message(s2_id, role="user", content="Investigate repo")
+            await db.add_message(
+                s2_id,
+                role="assistant",
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc-dangling-1",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": "{}"},
+                    }
+                ],
+            )
+            await db.insert_event(
+                s2_id,
+                "state_changed",
+                {"from_state": "PLANNING", "state": "ERROR", "error_message": "boom"},
+            )
+            res_plan = await client.post(
+                f"/api/sessions/{s2_id}/resume", json={"mode": "auto"}
+            )
+            assert res_plan.status_code == 202
+            assert res_plan.json()["mode"] == "plan"
+            assert res_plan.json()["state"] == "PLANNING"
+
+            # Wait until resumed plan finishes cleanly
+            s2_done = await _wait_for_state(client, s2_id, "WAITING_PLAN_APPROVAL")
+            assert any(
+                m["role"] == "tool"
+                and m["tool_call_id"] == "tc-dangling-1"
+                and "Interrupted before tool completed" in m["content"]
+                for m in s2_done["messages"]
+            )
+

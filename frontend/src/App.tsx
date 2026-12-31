@@ -63,6 +63,9 @@ export function App() {
   const [planVersion, setPlanVersion] = useState(0);
   const [currentModel, setCurrentModel] = useState("");
   const [currentPlanModel, setCurrentPlanModel] = useState<string | null>(null);
+  const [defaultMaxAgentSteps, setDefaultMaxAgentSteps] = useState(80);
+  const [sessionMaxSteps, setSessionMaxSteps] = useState<number | null>(null);
+  const [lastActiveMode, setLastActiveMode] = useState<"plan" | "execute" | null>(null);
   const [contextSummary, setContextSummary] = useState("");
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRecord | null>(null);
@@ -241,6 +244,11 @@ export function App() {
           const next = p.state as SessionState;
           setState(next);
           setErrorMessage((p.error_message as string | null) ?? null);
+          if (next === "PLANNING" || next === "WAITING_PLAN_APPROVAL") {
+            setLastActiveMode("plan");
+          } else if (next === "EXECUTING" || next === "WAITING_TOOL_APPROVAL") {
+            setLastActiveMode("execute");
+          }
           break;
         }
         case "session_updated": {
@@ -255,6 +263,9 @@ export function App() {
           }
           if ("plan_model_name" in p) {
             setCurrentPlanModel((p.plan_model_name as string | null) ?? null);
+          }
+          if ("max_agent_steps" in p) {
+            setSessionMaxSteps((p.max_agent_steps as number | null) ?? null);
           }
           break;
         }
@@ -487,6 +498,8 @@ export function App() {
       setPlanVersion(detail.plan_version);
       setCurrentModel(detail.model_name);
       setCurrentPlanModel(detail.plan_model_name);
+      setSessionMaxSteps(detail.max_agent_steps ?? null);
+      setLastActiveMode(detail.last_active_mode ?? null);
       setContextSummary(detail.context_summary);
       setMessages(detail.messages);
       setPendingApproval(detail.pending_approval);
@@ -549,6 +562,7 @@ export function App() {
           health.project_name || (projList[0]?.name ?? "プロジェクト未登録")
         );
         setSttAvailable(health.stt_available);
+        setDefaultMaxAgentSteps(health.default_max_agent_steps ?? 80);
         void refreshPushConfig();
 
         const overview = new OverviewEventStream(handleOverviewEvent);
@@ -643,6 +657,45 @@ export function App() {
       showToast("セッションの使用モデルを更新しました");
     } catch (err) {
       showToast(`モデル変更エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveMaxSteps = async (maxSteps: number) => {
+    if (!activeSessionId) return;
+    setBusy(true);
+    try {
+      const updated = await api.updateSessionSettings(activeSessionId, maxSteps);
+      setSessionMaxSteps(updated.max_agent_steps ?? null);
+      await refreshProjectsAndSessions();
+      showToast(
+        maxSteps === 0
+          ? "最大ステップ数を既定値に戻しました"
+          : `最大ステップ数を ${maxSteps} に更新しました`
+      );
+    } catch (err) {
+      showToast(`上限更新エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResumeSession = async (
+    mode: "auto" | "execute" | "plan" = "auto"
+  ) => {
+    if (!activeSessionId) return;
+    setBusy(true);
+    try {
+      const res = await api.resumeSession(activeSessionId, { mode });
+      setLastActiveMode(res.mode);
+      showToast(
+        res.mode === "execute"
+          ? `Execute モードで再開しました（上限: ${res.max_steps}）`
+          : `Plan モードで再開しました（上限: ${res.max_steps}）`
+      );
+    } catch (err) {
+      showToast(`再開エラー: ${(err as Error).message}`);
     } finally {
       setBusy(false);
     }
@@ -1045,8 +1098,11 @@ export function App() {
             voiceLang={voiceLang}
             sttAvailable={sttAvailable}
             hasProjects={projects.length > 0}
+            canResumeExecute={Boolean(planMarkdown.trim()) && lastActiveMode === "execute"}
+            effectiveMaxSteps={sessionMaxSteps ?? defaultMaxAgentSteps}
             busy={busy}
             onSendMessage={handleSendMessage}
+            onResumeSession={handleResumeSession}
             onDecideApproval={handleDecideApproval}
             onStopPreview={handleStopCommand}
             onCopyUrl={(url) => showToast(`コピーしました: ${url}`)}
@@ -1059,6 +1115,7 @@ export function App() {
               ]);
               setDrawerOpen(true);
             }}
+            onOpenSettings={handleOpenSettings}
           />
         )}
 
@@ -1134,6 +1191,8 @@ export function App() {
         sessionId={activeSessionId}
         currentModel={currentModel}
         currentPlanModel={currentPlanModel}
+        currentMaxSteps={sessionMaxSteps}
+        defaultMaxAgentSteps={defaultMaxAgentSteps}
         modelsInfo={modelsInfo}
         contextStats={contextStats}
         pushConfig={pushConfig}
@@ -1142,6 +1201,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onRefreshModels={refreshModels}
         onSaveModels={handleSaveModels}
+        onSaveMaxSteps={handleSaveMaxSteps}
         onRefreshContext={() =>
           activeSessionId ? refreshContextStats(activeSessionId) : Promise.resolve()
         }
