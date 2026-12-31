@@ -56,6 +56,18 @@ class CloneProjectRequest(BaseModel):
     description: str = Field(default="", max_length=500)
 
 
+class DeleteDirectoryRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    confirm_name: str = Field(..., min_length=1, max_length=100)
+
+
+class DeleteDirectoryResponse(BaseModel):
+    deleted: bool
+    name: str
+    path: str
+    unregistered_project_id: str | None = None
+
+
 class CreateSessionRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     project_id: str | None = Field(default=None, max_length=120)
@@ -151,10 +163,12 @@ class ProjectRecord(BaseModel):
     id: str
     name: str
     path: str
+    folder_name: str = ""
     description: str = ""
     is_default: bool = False
     exists: bool = False
     is_git_repo: bool = False
+    can_delete_directory: bool = False
     active_session_count: int = 0
     total_session_count: int = 0
     created_at: str
@@ -166,6 +180,7 @@ class ProjectCandidate(BaseModel):
     path: str
     is_git_repo: bool = False
     already_registered: bool = False
+    can_delete_directory: bool = False
 
 
 class DiscoverProjectsResponse(BaseModel):

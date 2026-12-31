@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  AlertTriangle,
   FolderGit2,
   FolderPlus,
   Plus,
@@ -10,6 +11,7 @@ import {
 } from "lucide-react";
 import type {
   DiscoverProjectsResponse,
+  ProjectCandidate,
   ProjectRecord,
   SessionState,
   SessionSummary,
@@ -34,7 +36,12 @@ interface WorkspaceDrawerProps {
     startSession: boolean
   ) => Promise<void>;
   onCloneProject: (url: string, name?: string) => Promise<void>;
-  onDeleteProject: (projectId: string) => Promise<void>;
+  onDeleteProject: (
+    projectId: string,
+    deleteFiles?: boolean,
+    confirmName?: string
+  ) => Promise<void>;
+  onDeleteDirectory: (name: string, confirmName: string) => Promise<void>;
   onSelectSession: (sessionId: string) => Promise<void>;
   onCreateSession: (projectId: string) => Promise<void>;
   onCancelSession: (sessionId: string) => Promise<void>;
@@ -42,6 +49,24 @@ interface WorkspaceDrawerProps {
 }
 
 type AddMode = "init" | "discover" | "clone";
+
+type DeleteTarget =
+  | {
+      kind: "project";
+      project: ProjectRecord;
+      folderName: string;
+    }
+  | {
+      kind: "directory";
+      candidate: ProjectCandidate;
+      folderName: string;
+    };
+
+function extractBaseName(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
 
 const SHORT_STATE: Record<SessionState, string> = {
   IDLE: "IDLE",
@@ -68,6 +93,7 @@ export function WorkspaceDrawer({
   onInitProject,
   onCloneProject,
   onDeleteProject,
+  onDeleteDirectory,
   onSelectSession,
   onCreateSession,
   onCancelSession,
@@ -90,11 +116,71 @@ export function WorkspaceDrawer({
   const [newPath, setNewPath] = useState("");
   const [newName, setNewName] = useState("");
 
+  // Safe deletion confirmation modal state
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const [alsoDeleteFiles, setAlsoDeleteFiles] = useState(false);
+  const [confirmFolderInput, setConfirmFolderInput] = useState("");
+
   if (!open) return null;
 
   const projectNameById = new Map(projects.map((p) => [p.id, p.name]));
   const targetProjectId =
     activeProjectId !== "all" ? activeProjectId : projects[0]?.id ?? "default";
+
+  const openProjectDeleteDialog = (project: ProjectRecord) => {
+    setDeleteTarget({
+      kind: "project",
+      project,
+      folderName: project.folder_name || extractBaseName(project.path),
+    });
+    setAlsoDeleteFiles(false);
+    setConfirmFolderInput("");
+  };
+
+  const openDirectoryDeleteDialog = (candidate: ProjectCandidate) => {
+    setDeleteTarget({
+      kind: "directory",
+      candidate,
+      folderName: candidate.name,
+    });
+    setAlsoDeleteFiles(true);
+    setConfirmFolderInput("");
+  };
+
+  const closeDeleteDialog = () => {
+    setDeleteTarget(null);
+    setAlsoDeleteFiles(false);
+    setConfirmFolderInput("");
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    if (deleteTarget.kind === "directory") {
+      if (confirmFolderInput.trim() !== deleteTarget.folderName) return;
+      await onDeleteDirectory(deleteTarget.candidate.name, confirmFolderInput.trim());
+      closeDeleteDialog();
+      return;
+    }
+    if (alsoDeleteFiles) {
+      if (confirmFolderInput.trim() !== deleteTarget.folderName) return;
+      await onDeleteProject(
+        deleteTarget.project.id,
+        true,
+        confirmFolderInput.trim()
+      );
+      closeDeleteDialog();
+      return;
+    }
+    await onDeleteProject(deleteTarget.project.id, false);
+    closeDeleteDialog();
+  };
+
+  const requiresNameMatch =
+    deleteTarget !== null &&
+    (deleteTarget.kind === "directory" || alsoDeleteFiles);
+  const confirmReady =
+    deleteTarget !== null &&
+    (!requiresNameMatch || confirmFolderInput.trim() === deleteTarget.folderName);
 
   const visibleSessions =
     activeProjectId === "all"
@@ -297,18 +383,32 @@ export function WorkspaceDrawer({
                                 {c.is_git_repo ? "git" : "non-git"}
                               </span>
                             </div>
-                            {c.already_registered ? (
-                              <span className="discover-registered">登録済</span>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                disabled={busy}
-                                onClick={() => void onAddProject(c.path, c.name)}
-                              >
-                                登録
-                              </button>
-                            )}
+                            <div className="discover-actions">
+                              {c.already_registered ? (
+                                <span className="discover-registered">登録済</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={busy}
+                                  onClick={() => void onAddProject(c.path, c.name)}
+                                >
+                                  登録
+                                </button>
+                              )}
+                              {c.can_delete_directory && (
+                                <button
+                                  type="button"
+                                  className="icon-btn-plain danger"
+                                  disabled={busy}
+                                  onClick={() => openDirectoryDeleteDialog(c)}
+                                  title="ディレクトリを削除"
+                                  aria-label={`Delete directory ${c.name}`}
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              )}
+                            </div>
                           </li>
                         ))}
                       </ul>
@@ -445,10 +545,10 @@ export function WorkspaceDrawer({
                   {!p.is_default && (
                     <button
                       type="button"
-                      className="icon-btn-plain"
+                      className="icon-btn-plain danger"
                       disabled={busy || p.active_session_count > 0}
-                      onClick={() => void onDeleteProject(p.id)}
-                      title="プロジェクト登録解除"
+                      onClick={() => openProjectDeleteDialog(p)}
+                      title="プロジェクト削除 / 登録解除"
                       aria-label={`Delete project ${p.name}`}
                     >
                       <Trash2 size={14} />
@@ -549,6 +649,126 @@ export function WorkspaceDrawer({
           </section>
         </div>
       </aside>
+
+      {deleteTarget && (
+        <div
+          className="confirm-dialog-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!busy) closeDeleteDialog();
+          }}
+          role="alertdialog"
+          aria-modal="true"
+        >
+          <div className="confirm-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="confirm-dialog-header">
+              <span className="confirm-dialog-title">
+                <AlertTriangle size={16} />
+                {deleteTarget.kind === "directory"
+                  ? "ディレクトリの完全削除"
+                  : "プロジェクトの削除確認"}
+              </span>
+              <button
+                type="button"
+                className="icon-btn-plain"
+                disabled={busy}
+                onClick={closeDeleteDialog}
+                aria-label="Close confirmation dialog"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {deleteTarget.kind === "project" ? (
+              <>
+                <p className="confirm-dialog-text">
+                  <strong>{deleteTarget.project.name}</strong> を LocalPilot から登録解除します。通常はディスク上のフォルダ・ファイルは保持されます。
+                </p>
+                <div className="confirm-dialog-path">{deleteTarget.project.path}</div>
+                {deleteTarget.project.can_delete_directory && (
+                  <div className="danger-box">
+                    <label className="add-checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={alsoDeleteFiles}
+                        disabled={busy}
+                        onChange={(e) => {
+                          setAlsoDeleteFiles(e.target.checked);
+                          if (!e.target.checked) setConfirmFolderInput("");
+                        }}
+                      />
+                      <span>ディスク上のディレクトリごと完全削除する（復元不可）</span>
+                    </label>
+                    {alsoDeleteFiles && (
+                      <>
+                        <p className="danger-warning-text">
+                          確認のため、フォルダ名 <code>{deleteTarget.folderName}</code> を正確に入力してください。
+                        </p>
+                        <input
+                          type="text"
+                          className="text-input danger-confirm-input"
+                          placeholder={deleteTarget.folderName}
+                          value={confirmFolderInput}
+                          disabled={busy}
+                          onChange={(e) => setConfirmFolderInput(e.target.value)}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                      </>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <p className="confirm-dialog-text">
+                  <code>PROJECT_BASE_DIR</code> 配下のディレクトリを完全に削除します。この操作は元に戻せません。
+                  {deleteTarget.candidate.already_registered && "（登録済みプロジェクトの登録も同時に解除されます）"}
+                </p>
+                <div className="confirm-dialog-path">{deleteTarget.candidate.path}</div>
+                <div className="danger-box">
+                  <p className="danger-warning-text">
+                    誤削除防止のため、フォルダ名 <code>{deleteTarget.folderName}</code> を正確に入力してください。
+                  </p>
+                  <input
+                    type="text"
+                    className="text-input danger-confirm-input"
+                    placeholder={deleteTarget.folderName}
+                    value={confirmFolderInput}
+                    disabled={busy}
+                    onChange={(e) => setConfirmFolderInput(e.target.value)}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </div>
+              </>
+            )}
+
+            <div className="confirm-dialog-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={busy}
+                onClick={closeDeleteDialog}
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${requiresNameMatch ? "btn-danger" : "btn-primary"}`}
+                disabled={busy || !confirmReady}
+                onClick={() => void handleConfirmDelete()}
+              >
+                {deleteTarget.kind === "directory"
+                  ? "完全に削除する"
+                  : alsoDeleteFiles
+                    ? "完全削除する"
+                    : "登録のみ解除"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

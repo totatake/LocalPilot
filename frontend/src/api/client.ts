@@ -4,6 +4,7 @@ import type {
   CommandLogRecord,
   CompressContextResponse,
   ContextStatsResponse,
+  DeleteDirectoryResponse,
   DiffResponse,
   DiscoverProjectsResponse,
   HealthResponse,
@@ -94,9 +95,28 @@ export const api = {
       }),
     }),
 
-  deleteProject: (projectId: string) =>
-    requestJson<void>(`/api/projects/${encodeURIComponent(projectId)}`, {
+  deleteProject: (
+    projectId: string,
+    opts?: { deleteFiles?: boolean; confirmName?: string }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.deleteFiles) {
+      params.set("delete_files", "true");
+      params.set("confirm_name", opts.confirmName ?? "");
+    }
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<void>(`/api/projects/${encodeURIComponent(projectId)}${qs}`, {
       method: "DELETE",
+    });
+  },
+
+  deleteProjectDirectory: (name: string, confirmName: string) =>
+    requestJson<DeleteDirectoryResponse>("/api/projects/directories/delete", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        confirm_name: confirmName,
+      }),
     }),
 
   listSessions: (projectId?: string) => {

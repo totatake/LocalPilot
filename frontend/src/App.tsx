@@ -803,48 +803,79 @@ export function App() {
     }
   };
 
-  const handleDeleteProject = async (projectId: string) => {
-    setBusy(true);
-    try {
-      await api.deleteProject(projectId);
-      if (activeProjectFilter === projectId) {
-        setActiveProjectFilter("all");
-      }
-      const [{ projList, sessList }] = await Promise.all([
-        refreshProjectsAndSessions(),
-        refreshProjectDiscovery(),
-      ]);
-      if (projList.length === 0) {
+  const syncAfterProjectRemoved = async (
+    removedProjectId: string | null,
+    toastMessage: string
+  ) => {
+    if (removedProjectId && activeProjectFilter === removedProjectId) {
+      setActiveProjectFilter("all");
+    }
+    const [{ projList, sessList }] = await Promise.all([
+      refreshProjectsAndSessions(),
+      refreshProjectDiscovery(),
+    ]);
+    if (projList.length === 0) {
+      streamRef.current?.stop();
+      streamRef.current = null;
+      setActiveSessionId(null);
+      setMessages([]);
+      setStreaming(null);
+      setPendingApproval(null);
+      setPlanMarkdown("");
+      setPlanVersion(0);
+      setDiff(null);
+      setCommands([]);
+      setPreviews([]);
+      setContextSummary("");
+      setContextStats(null);
+      setProjectName("プロジェクト未登録");
+    } else if (
+      activeSessionId &&
+      !sessList.some((s) => s.id === activeSessionId)
+    ) {
+      if (sessList.length > 0) {
+        await hydrateSession(sessList[0].id);
+      } else {
         streamRef.current?.stop();
         streamRef.current = null;
         setActiveSessionId(null);
-        setMessages([]);
-        setStreaming(null);
-        setPendingApproval(null);
-        setPlanMarkdown("");
-        setPlanVersion(0);
-        setDiff(null);
-        setCommands([]);
-        setPreviews([]);
-        setContextSummary("");
-        setContextStats(null);
-        setProjectName("プロジェクト未登録");
-      } else if (
-        activeSessionId &&
-        !sessList.some((s) => s.id === activeSessionId)
-      ) {
-        if (sessList.length > 0) {
-          await hydrateSession(sessList[0].id);
-        } else {
-          streamRef.current?.stop();
-          streamRef.current = null;
-          setActiveSessionId(null);
-          setProjectName(projList[0].name);
-        }
+        setProjectName(projList[0].name);
       }
-      showToast("プロジェクト登録を解除しました");
+    }
+    showToast(toastMessage);
+  };
+
+  const handleDeleteProject = async (
+    projectId: string,
+    deleteFiles = false,
+    confirmName?: string
+  ) => {
+    setBusy(true);
+    try {
+      await api.deleteProject(projectId, { deleteFiles, confirmName });
+      await syncAfterProjectRemoved(
+        projectId,
+        deleteFiles
+          ? "プロジェクトとディレクトリを削除しました"
+          : "プロジェクト登録を解除しました"
+      );
     } catch (err) {
       showToast(`プロジェクト削除エラー: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteDirectory = async (name: string, confirmName: string) => {
+    setBusy(true);
+    try {
+      const res = await api.deleteProjectDirectory(name, confirmName);
+      await syncAfterProjectRemoved(
+        res.unregistered_project_id,
+        `ディレクトリを削除しました: ${res.name}`
+      );
+    } catch (err) {
+      showToast(`ディレクトリ削除エラー: ${(err as Error).message}`);
     } finally {
       setBusy(false);
     }
@@ -1091,6 +1122,7 @@ export function App() {
         onInitProject={handleInitProject}
         onCloneProject={handleCloneProject}
         onDeleteProject={handleDeleteProject}
+        onDeleteDirectory={handleDeleteDirectory}
         onSelectSession={handleSelectSession}
         onCreateSession={handleCreateSession}
         onCancelSession={handleCancel}

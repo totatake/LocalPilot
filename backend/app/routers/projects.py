@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,13 +19,18 @@ from app.git_checkpoint import is_git_repo
 from app.models import (
     CloneProjectRequest,
     CreateProjectRequest,
+    DeleteDirectoryRequest,
+    DeleteDirectoryResponse,
     DiscoverProjectsResponse,
     InitProjectRequest,
     ProjectCandidate,
     ProjectRecord,
 )
+from app.preview_detector import PreviewProcessManager
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 _FORBIDDEN_SYSTEM_PATHS = frozenset(
     {
@@ -56,21 +62,129 @@ def _get_deps(request: Request) -> tuple[Settings, Database, SessionManager]:
     )
 
 
+def _get_preview_manager(request: Request) -> PreviewProcessManager | None:
+    return getattr(request.app.state, "preview_manager", None)
+
+
+def _check_deletable_base_child(
+    raw_target: Path, settings: Settings
+) -> tuple[bool, str | None]:
+    base_dir = settings.project_base_path.expanduser().resolve()
+    if base_dir in _FORBIDDEN_SYSTEM_PATHS:
+        return False, f"Base directory cannot be a system directory: {base_dir}"
+    if not base_dir.exists() or not base_dir.is_dir():
+        return False, f"Base directory does not exist: {base_dir}"
+    if raw_target.parent != base_dir:
+        return False, "Only direct child directories under PROJECT_BASE_DIR can be deleted."
+    if raw_target.is_symlink():
+        return False, "Symbolic links cannot be deleted."
+    if not raw_target.exists():
+        return False, "Directory not found."
+    if not raw_target.is_dir():
+        return False, "Target is not a directory."
+
+    resolved = raw_target.resolve()
+    if resolved.parent != base_dir:
+        return False, "Resolved path escapes PROJECT_BASE_DIR."
+    if resolved in _FORBIDDEN_SYSTEM_PATHS or resolved == Path.home().resolve():
+        return False, f"Protected directory cannot be deleted: {resolved}"
+    if resolved == _REPO_ROOT or _REPO_ROOT.is_relative_to(resolved):
+        return False, "LocalPilot repository directory cannot be deleted."
+    if settings.data_dir_path.is_relative_to(resolved) or settings.database_file_path.is_relative_to(
+        resolved
+    ):
+        return False, "Directory containing LocalPilot data cannot be deleted."
+    if settings.has_target_project_dir and resolved == settings.target_project_path:
+        return False, "Configured TARGET_PROJECT_DIR cannot be deleted."
+
+    allowed_roots = settings.allowed_project_root_paths
+    if allowed_roots and not any(resolved.is_relative_to(r) for r in allowed_roots):
+        return False, "Directory is outside ALLOWED_PROJECT_ROOTS."
+    return True, None
+
+
+def _on_rm_error(func, p: str, _exc: BaseException) -> None:
+    try:
+        parent = os.path.dirname(p)
+        if parent and os.path.exists(parent):
+            pmode = os.stat(parent).st_mode
+            os.chmod(parent, pmode | stat.S_IWUSR | stat.S_IXUSR)
+        if os.path.exists(p):
+            mode = os.stat(p).st_mode
+            if os.path.isdir(p):
+                os.chmod(p, mode | stat.S_IWUSR | stat.S_IXUSR)
+            else:
+                os.chmod(p, mode | stat.S_IWUSR)
+    except OSError:
+        pass
+    func(p)
+
+
+def _remove_tree_safe(path: Path) -> None:
+    shutil.rmtree(path, onexc=_on_rm_error)
+
+
+async def _assert_no_active_work_in_path(
+    target: Path,
+    db: Database,
+    session_manager: SessionManager,
+    preview_manager: PreviewProcessManager | None,
+    project_id: str | None = None,
+) -> None:
+    sessions = await db.list_sessions()
+    for s in sessions:
+        matches_project = project_id is not None and s.project_id == project_id
+        matches_path = False
+        if s.project_path.strip():
+            try:
+                matches_path = Path(s.project_path).expanduser().resolve() == target
+            except OSError:
+                matches_path = False
+        if not (matches_project or matches_path):
+            continue
+        if session_manager.is_running(s.id):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete directory while a session is running in it.",
+            )
+        if preview_manager is not None and preview_manager.count_active_for_session(s.id) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete directory while a background preview process is running in it.",
+            )
+
+
 async def _enrich_project(
     project: ProjectRecord,
     session_counts: dict[str, int],
     active_counts: dict[str, int],
     *,
+    settings: Settings,
     protect_default: bool = True,
 ) -> ProjectRecord:
     p = Path(project.path)
     exists = p.exists() and p.is_dir()
     git_ok = await is_git_repo(p) if exists else False
+    folder_name = p.name
+    effective_default = bool(project.is_default and protect_default)
+    can_delete_dir = False
+    if not effective_default and exists and folder_name:
+        base_dir = settings.project_base_path.expanduser().resolve()
+        candidate = base_dir / folder_name
+        try:
+            same_path = p.expanduser().resolve() == candidate.resolve()
+        except OSError:
+            same_path = False
+        if same_path:
+            ok, _ = _check_deletable_base_child(candidate, settings)
+            can_delete_dir = ok
     return project.model_copy(
         update={
-            "is_default": bool(project.is_default and protect_default),
+            "folder_name": folder_name,
+            "is_default": effective_default,
             "exists": exists,
             "is_git_repo": git_ok,
+            "can_delete_directory": can_delete_dir,
             "total_session_count": session_counts.get(project.id, 0),
             "active_session_count": active_counts.get(project.id, 0),
         }
@@ -262,7 +376,9 @@ async def list_projects(request: Request) -> list[ProjectRecord]:
 
     protect = settings.has_target_project_dir
     return [
-        await _enrich_project(p, total_counts, active_counts, protect_default=protect)
+        await _enrich_project(
+            p, total_counts, active_counts, settings=settings, protect_default=protect
+        )
         for p in projects
     ]
 
@@ -306,12 +422,14 @@ async def discover_projects(request: Request) -> DiscoverProjectsResponse:
             continue
         if allowed_roots and not any(resolved.is_relative_to(r) for r in allowed_roots):
             continue
+        can_del, _ = _check_deletable_base_child(entry, settings)
         candidates.append(
             ProjectCandidate(
                 name=entry.name,
                 path=str(resolved),
                 is_git_repo=(entry / ".git").exists(),
                 already_registered=str(resolved) in registered_paths,
+                can_delete_directory=can_del,
             )
         )
 
@@ -342,7 +460,7 @@ async def create_project(request: Request, body: CreateProjectRequest) -> Projec
         description=body.description,
     )
     return await _enrich_project(
-        created, {}, {}, protect_default=settings.has_target_project_dir
+        created, {}, {}, settings=settings, protect_default=settings.has_target_project_dir
     )
 
 
@@ -380,7 +498,7 @@ async def init_project(request: Request, body: InitProjectRequest) -> ProjectRec
         description=description,
     )
     return await _enrich_project(
-        created, {}, {}, protect_default=settings.has_target_project_dir
+        created, {}, {}, settings=settings, protect_default=settings.has_target_project_dir
     )
 
 
@@ -417,12 +535,67 @@ async def clone_project(request: Request, body: CloneProjectRequest) -> ProjectR
         description=body.description.strip(),
     )
     return await _enrich_project(
-        created, {}, {}, protect_default=settings.has_target_project_dir
+        created, {}, {}, settings=settings, protect_default=settings.has_target_project_dir
+    )
+
+
+@router.post("/directories/delete", response_model=DeleteDirectoryResponse)
+async def delete_project_directory(
+    request: Request, body: DeleteDirectoryRequest
+) -> DeleteDirectoryResponse:
+    """Permanently delete a direct child directory under PROJECT_BASE_DIR after exact-name confirmation."""
+    settings, db, session_manager = _get_deps(request)
+    slug = _validate_project_slug(body.name)
+    if body.confirm_name.strip() != slug:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirmation folder name does not match the target directory.",
+        )
+
+    base_dir = _validate_base_dir(settings)
+    raw_target = base_dir / slug
+    if raw_target.is_symlink():
+        raise HTTPException(status_code=400, detail="Symbolic links cannot be deleted.")
+    if not raw_target.exists():
+        raise HTTPException(status_code=404, detail=f"Directory not found: {raw_target}")
+
+    ok, reason = _check_deletable_base_child(raw_target, settings)
+    if not ok:
+        raise HTTPException(status_code=400, detail=reason or "Directory cannot be deleted.")
+
+    resolved = raw_target.resolve()
+    existing_proj = await db.get_project_by_path(str(resolved))
+    if existing_proj is not None and existing_proj.is_default and settings.has_target_project_dir:
+        raise HTTPException(status_code=400, detail="Default project directory cannot be deleted.")
+
+    await _assert_no_active_work_in_path(
+        resolved,
+        db,
+        session_manager,
+        _get_preview_manager(request),
+        existing_proj.id if existing_proj is not None else None,
+    )
+
+    async with session_manager.get_project_lock(resolved):
+        await asyncio.to_thread(_remove_tree_safe, resolved)
+        if existing_proj is not None:
+            await db.delete_project(existing_proj.id)
+
+    return DeleteDirectoryResponse(
+        deleted=True,
+        name=slug,
+        path=str(resolved),
+        unregistered_project_id=existing_proj.id if existing_proj is not None else None,
     )
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_project(request: Request, project_id: str) -> None:
+async def delete_project(
+    request: Request,
+    project_id: str,
+    delete_files: bool = False,
+    confirm_name: str = "",
+) -> None:
     settings, db, session_manager = _get_deps(request)
     project = await db.get_project(project_id)
     if project is None:
@@ -432,11 +605,44 @@ async def delete_project(request: Request, project_id: str) -> None:
             status_code=400, detail="Default project cannot be deleted."
         )
 
-    project_sessions = await db.list_sessions(project_id=project_id)
-    if any(session_manager.is_running(s.id) for s in project_sessions):
+    if not delete_files:
+        project_sessions = await db.list_sessions(project_id=project_id)
+        if any(session_manager.is_running(s.id) for s in project_sessions):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete project while one of its sessions is running.",
+            )
+        await db.delete_project(project_id)
+        return
+
+    project_path_obj = Path(project.path)
+    folder_name = project_path_obj.name
+    if confirm_name.strip() != folder_name:
         raise HTTPException(
-            status_code=409,
-            detail="Cannot delete project while one of its sessions is running.",
+            status_code=400,
+            detail="Confirmation folder name does not match the target project directory.",
         )
 
-    await db.delete_project(project_id)
+    base_dir = _validate_base_dir(settings)
+    raw_target = base_dir / folder_name
+    if project_path_obj.expanduser().resolve() != raw_target.resolve():
+        raise HTTPException(
+            status_code=400,
+            detail="Only direct child directories under PROJECT_BASE_DIR can be deleted from disk.",
+        )
+    ok, reason = _check_deletable_base_child(raw_target, settings)
+    if not ok:
+        raise HTTPException(status_code=400, detail=reason or "Directory cannot be deleted.")
+
+    resolved = raw_target.resolve()
+    await _assert_no_active_work_in_path(
+        resolved,
+        db,
+        session_manager,
+        _get_preview_manager(request),
+        project_id,
+    )
+
+    async with session_manager.get_project_lock(resolved):
+        await asyncio.to_thread(_remove_tree_safe, resolved)
+        await db.delete_project(project_id)

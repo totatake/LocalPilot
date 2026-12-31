@@ -14,7 +14,7 @@
 ### モバイル UI・PWA・ワークスペース・プレビュー
 - **PWA 対応 & キーボード最適化**: `manifest.webmanifest`（明示的 `id` 付き・接続元ごとの名前/アイコン自動切替対応）・各種アイコン・Service Worker（`/api/*` と SSE は完全バイパス）を備え、Android Chrome の「ホーム画面に追加 / アプリをインストール」でスタンドアロン動作します。LAN 接続時は `LocalPilot LAN`（エメラルドアイコン）、Tailscale 接続時は `LocalPilot TS`（ブルーアイコン）として自動区別され、`.env` で名前を自由にカスタマイズできます。`interactive-widget=resizes-content` + `visualViewport` 追従により、複数行入力中も仮想キーボードと入力欄が重なりません。
 - **シンタックスハイライト付き Diff ビューア**: `highlight.js`（15 言語）による色分け、デュアル行番号ガター、ハンク（`@@ ... @@`）折りたたみ、折り返し切替、チェックポイントごとの **復元前変更プレビュー** に対応。
-- **複数プロジェクト & 並列セッション管理**: ヘッダー左のレイヤーボタン（`WorkspaceDrawer`）から、`PROJECT_BASE_DIR` 配下への **新規作成**（`git init -b main` + 初回コミット）、既存フォルダの **フォルダ選択**（ワンタップ登録・絶対パス直接指定）、リモートリポジトリの **Git Clone** を行えます。複数セッションの並列稼働状況は `/api/events` グローバル SSE でリアルタイム確認・切替・停止できます。
+- **複数プロジェクト & 並列セッション管理**: ヘッダー左のレイヤーボタン（`WorkspaceDrawer`）から、`PROJECT_BASE_DIR` 配下への **新規作成**（`git init -b main` + 初回コミット）、既存フォルダの **フォルダ選択**（ワンタップ登録・絶対パス直接指定・**安全なディレクトリ削除**）、リモートリポジトリの **Git Clone** を行えます。ディレクトリ削除時はフォルダ名の完全一致入力を必須とし、登録解除のみ／ディスク完全削除を選択できます。複数セッションの並列稼働状況は `/api/events` グローバル SSE でリアルタイム確認・切替・停止できます。
 - **Tailscale / LAN ライブプレビュー連携**: `run_command` で `background: true` を指定して開発サーバー（Vite / FastAPI / Next.js 等）を起動すると、出力からポートを自動検知して `[Chat]` および `[Terminal]` に「プレビューを開く」「URL コピー」「停止」ボタンを表示します。
 
 ### モデル切替・コンテキスト圧縮・音声入力・Web Push
@@ -23,7 +23,16 @@
 - **音声入力**: チャット入力欄のマイクボタンから Web Speech API（`ja-JP` / `en-US`）で音声入力できます。`STT_BASE_URL` 設定時はローカル Whisper 互換 API プロキシ（`/api/audio/transcribe`）へのフォールバックにも対応。
 - **Web Push 通知**: VAPID 鍵を自動生成・永続化し、バックグラウンド実行中の「計画承認待ち」「ツール承認待ち」「タスク完了」「エラー発生」をスマホへ通知。通知タップで該当セッション・タブを開きます（`tailscale serve` 等の HTTPS 環境必須）。
 
-> 機能構成の詳細は [docs/ROADMAP.md](docs/ROADMAP.md) を参照してください。
+## ドキュメント一覧
+
+| ドキュメント | 内容 |
+| --- | --- |
+| [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | 要件定義（目的・機能要件・非機能要件・スコープ外） |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | アーキテクチャ設計（構成図・状態遷移・シーケンス・ER 図・API / SSE カタログ） |
+| [docs/adr/README.md](docs/adr/README.md) | アーキテクチャ決定記録（ADR-0001〜0005） |
+| [docs/TESTING.md](docs/TESTING.md) | テスト計画・自動テスト構成・実機チェックリスト |
+| [docs/USER_MANUAL.md](docs/USER_MANUAL.md) | ユーザマニュアル（導入・LAN HTTPS・PWA・プロジェクト管理／削除・トラブルシューティング） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 機能構成・今後の拡張アイデア |
 
 ---
 
@@ -36,7 +45,12 @@ LocalPilot/
 ├── .gitignore
 ├── README.md
 ├── docs/
-│   └── ROADMAP.md               # 機能構成・今後の拡張アイデア
+│   ├── REQUIREMENTS.md          # 要件定義書
+│   ├── ARCHITECTURE.md          # アーキテクチャ設計書
+│   ├── TESTING.md               # テスト仕様・実機チェックリスト
+│   ├── USER_MANUAL.md           # ユーザマニュアル
+│   ├── ROADMAP.md               # 機能構成・今後の拡張アイデア
+│   └── adr/                     # Architecture Decision Records（0001〜0005）
 ├── backend/
 │   ├── requirements.txt
 │   ├── pytest.ini

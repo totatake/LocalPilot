@@ -24,10 +24,12 @@ export interface ProjectRecord {
   id: string;
   name: string;
   path: string;
+  folder_name?: string;
   description: string;
   is_default: boolean;
   exists: boolean;
   is_git_repo: boolean;
+  can_delete_directory?: boolean;
   active_session_count: number;
   total_session_count: number;
   created_at: string;
@@ -39,6 +41,7 @@ export interface ProjectCandidate {
   path: string;
   is_git_repo: boolean;
   already_registered: boolean;
+  can_delete_directory?: boolean;
 }
 
 export interface DiscoverProjectsResponse {
@@ -46,6 +49,13 @@ export interface DiscoverProjectsResponse {
   exists: boolean;
   allowed_roots: string[];
   candidates: ProjectCandidate[];
+}
+
+export interface DeleteDirectoryResponse {
+  deleted: boolean;
+  name: string;
+  path: string;
+  unregistered_project_id: string | null;
 }
 
 export interface PreviewUrlItem {
@@ -214,6 +224,8 @@ export interface HealthResponse {
   project_count?: number;
   stt_available: boolean;
   push_enabled: boolean;
+  https_enabled?: boolean;
+  https_port?: number | null;
 }
 
 export interface ModelInfo {

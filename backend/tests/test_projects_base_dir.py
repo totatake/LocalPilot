@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -432,5 +434,248 @@ async def test_pwa_manifest_custom_names_and_missing_lan_icons(make_settings, tm
 
             r_ts = await client.get("/manifest.webmanifest", headers={"Host": "pc.tailnet.ts.net"})
             assert r_ts.json()["name"] == "LP Remote"
+
+
+async def test_delete_directory_endpoint_validations_and_guards(
+    make_settings, tmp_path: Path, monkeypatch
+) -> None:
+    base = tmp_path / "projects_base"
+    base.mkdir()
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("do not delete\n", encoding="utf-8")
+
+    # Symlink inside base pointing outside base
+    symlink_entry = base / "EscapeLink"
+    symlink_entry.symlink_to(outside, target_is_directory=True)
+
+    # Unregistered folder containing read-only .git/objects file & dir
+    unreg = base / "DisposableRepo"
+    obj_dir = unreg / ".git" / "objects" / "ab"
+    obj_dir.mkdir(parents=True)
+    ro_obj = obj_dir / "cdef1234"
+    ro_obj.write_bytes(b"readonly-git-object")
+    os.chmod(ro_obj, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    os.chmod(obj_dir, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP)
+
+    # Registered folder inside base
+    reg_dir = base / "RegisteredRepo"
+    reg_dir.mkdir()
+    (reg_dir / "README.md").write_text("# Registered\n", encoding="utf-8")
+
+    # Folder with active work (running session / active preview)
+    busy_dir = base / "BusyRepo"
+    busy_dir.mkdir()
+    (busy_dir / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+    settings = make_settings(
+        target_project_dir="",
+        project_base_dir=str(base),
+        allowed_project_roots=str(base),
+    )
+    app = create_app(settings=settings, llm_client=FakeLLMClient([]))
+
+    try:
+        async with LifespanManager(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                # Register RegisteredRepo and BusyRepo
+                r_reg = await client.post("/api/projects", json={"path": str(reg_dir)})
+                assert r_reg.status_code == 201
+                reg_id = r_reg.json()["id"]
+                assert r_reg.json()["folder_name"] == "RegisteredRepo"
+                assert r_reg.json()["can_delete_directory"] is True
+
+                r_busy = await client.post("/api/projects", json={"path": str(busy_dir)})
+                assert r_busy.status_code == 201
+                busy_id = r_busy.json()["id"]
+
+                # Discover marks normal dirs as deletable and excludes symlinks resolving outside ALLOWED_PROJECT_ROOTS
+                disc = (await client.get("/api/projects/discover")).json()
+                by_name = {c["name"]: c for c in disc["candidates"]}
+                assert by_name["DisposableRepo"]["can_delete_directory"] is True
+                assert "EscapeLink" not in by_name
+
+                # Wrong confirm_name -> 400, folder untouched
+                r_mismatch = await client.post(
+                    "/api/projects/directories/delete",
+                    json={"name": "DisposableRepo", "confirm_name": "WrongName"},
+                )
+                assert r_mismatch.status_code == 400
+                assert unreg.exists()
+
+                # Invalid slugs / path traversal -> 400
+                for bad_slug in ["../etc", "a/b", ".git", ".hidden", "has space"]:
+                    r_bad = await client.post(
+                        "/api/projects/directories/delete",
+                        json={"name": bad_slug, "confirm_name": bad_slug},
+                    )
+                    assert r_bad.status_code == 400, f"Expected 400 for {bad_slug!r}"
+
+                # Symlink pointing outside -> 400, symlink and target untouched
+                r_sym = await client.post(
+                    "/api/projects/directories/delete",
+                    json={"name": "EscapeLink", "confirm_name": "EscapeLink"},
+                )
+                assert r_sym.status_code == 400
+                assert symlink_entry.is_symlink()
+                assert (outside / "secret.txt").is_file()
+
+                # Missing folder -> 404
+                r_missing = await client.post(
+                    "/api/projects/directories/delete",
+                    json={"name": "NoSuchDir", "confirm_name": "NoSuchDir"},
+                )
+                assert r_missing.status_code == 404
+
+                # Active session guard -> 409, folder untouched
+                sess_resp = await client.post(
+                    "/api/sessions", json={"title": "Busy", "project_id": busy_id}
+                )
+                assert sess_resp.status_code == 201
+                busy_sid = sess_resp.json()["id"]
+
+                orig_is_running = app.state.session_manager.is_running
+                monkeypatch.setattr(
+                    app.state.session_manager,
+                    "is_running",
+                    lambda sid: True if sid == busy_sid else orig_is_running(sid),
+                )
+                r_running = await client.post(
+                    "/api/projects/directories/delete",
+                    json={"name": "BusyRepo", "confirm_name": "BusyRepo"},
+                )
+                assert r_running.status_code == 409
+                assert busy_dir.exists()
+                monkeypatch.setattr(app.state.session_manager, "is_running", orig_is_running)
+
+                # Active background preview guard -> 409, folder untouched
+                orig_active_cnt = app.state.preview_manager.count_active_for_session
+                monkeypatch.setattr(
+                    app.state.preview_manager,
+                    "count_active_for_session",
+                    lambda sid: 1 if sid == busy_sid else orig_active_cnt(sid),
+                )
+                r_preview = await client.post(
+                    "/api/projects/directories/delete",
+                    json={"name": "BusyRepo", "confirm_name": "BusyRepo"},
+                )
+                assert r_preview.status_code == 409
+                assert busy_dir.exists()
+                monkeypatch.setattr(
+                    app.state.preview_manager, "count_active_for_session", orig_active_cnt
+                )
+
+                # Unregistered folder with read-only .git/objects -> 200, completely deleted
+                r_del_unreg = await client.post(
+                    "/api/projects/directories/delete",
+                    json={"name": "DisposableRepo", "confirm_name": "DisposableRepo"},
+                )
+                assert r_del_unreg.status_code == 200
+                data_unreg = r_del_unreg.json()
+                assert data_unreg["deleted"] is True
+                assert data_unreg["name"] == "DisposableRepo"
+                assert data_unreg["unregistered_project_id"] is None
+                assert not unreg.exists()
+
+                # Registered folder -> 200, DB record removed & disk deleted
+                r_del_reg = await client.post(
+                    "/api/projects/directories/delete",
+                    json={"name": "RegisteredRepo", "confirm_name": "RegisteredRepo"},
+                )
+                assert r_del_reg.status_code == 200
+                data_reg = r_del_reg.json()
+                assert data_reg["deleted"] is True
+                assert data_reg["unregistered_project_id"] == reg_id
+                assert not reg_dir.exists()
+                remaining_ids = {p["id"] for p in (await client.get("/api/projects")).json()}
+                assert reg_id not in remaining_ids
+    finally:
+        # Ensure pytest tmp_path cleanup succeeds even if an earlier assertion failed
+        if obj_dir.exists():
+            os.chmod(obj_dir, stat.S_IRWXU)
+        if ro_obj.exists():
+            os.chmod(ro_obj, stat.S_IRUSR | stat.S_IWUSR)
+
+
+async def test_delete_project_unregister_vs_delete_files_and_outside_base(
+    make_settings, tmp_path: Path
+) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    outside_root = tmp_path / "extra_root"
+    outside_root.mkdir()
+
+    keep_dir = base / "KeepFilesRepo"
+    keep_dir.mkdir()
+    (keep_dir / "main.py").write_text("print('keep')\n", encoding="utf-8")
+
+    wipe_dir = base / "WipeFilesRepo"
+    wipe_dir.mkdir()
+    (wipe_dir / "main.py").write_text("print('wipe')\n", encoding="utf-8")
+
+    outside_dir = outside_root / "OutsideRepo"
+    outside_dir.mkdir()
+    (outside_dir / "main.py").write_text("print('outside')\n", encoding="utf-8")
+
+    settings = make_settings(
+        target_project_dir="",
+        project_base_dir=str(base),
+        allowed_project_roots=f"{base},{outside_root}",
+    )
+    app = create_app(settings=settings, llm_client=FakeLLMClient([]))
+
+    async with LifespanManager(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r_keep = await client.post("/api/projects", json={"path": str(keep_dir)})
+            r_wipe = await client.post("/api/projects", json={"path": str(wipe_dir)})
+            r_out = await client.post("/api/projects", json={"path": str(outside_dir)})
+            assert r_keep.status_code == 201
+            assert r_wipe.status_code == 201
+            assert r_out.status_code == 201
+
+            keep_id = r_keep.json()["id"]
+            wipe_id = r_wipe.json()["id"]
+            out_id = r_out.json()["id"]
+            assert r_wipe.json()["can_delete_directory"] is True
+            assert r_out.json()["can_delete_directory"] is False
+
+            # Default delete_files=false unregisters DB only and keeps folder
+            r_unreg = await client.delete(f"/api/projects/{keep_id}")
+            assert r_unreg.status_code == 204
+            assert keep_dir.is_dir()
+            assert (keep_dir / "main.py").is_file()
+
+            # delete_files=true with wrong confirm_name -> 400, keeps both DB and disk
+            r_wrong = await client.delete(
+                f"/api/projects/{wipe_id}",
+                params={"delete_files": "true", "confirm_name": "WrongRepo"},
+            )
+            assert r_wrong.status_code == 400
+            assert wipe_dir.is_dir()
+            assert any(p["id"] == wipe_id for p in (await client.get("/api/projects")).json())
+
+            # delete_files=true with matching confirm_name -> 204, deletes both DB and disk
+            r_ok = await client.delete(
+                f"/api/projects/{wipe_id}",
+                params={"delete_files": "true", "confirm_name": "WipeFilesRepo"},
+            )
+            assert r_ok.status_code == 204
+            assert not wipe_dir.exists()
+            assert not any(p["id"] == wipe_id for p in (await client.get("/api/projects")).json())
+
+            # Outside PROJECT_BASE_DIR rejects delete_files=true even with matching name
+            r_out_del = await client.delete(
+                f"/api/projects/{out_id}",
+                params={"delete_files": "true", "confirm_name": "OutsideRepo"},
+            )
+            assert r_out_del.status_code == 400
+            assert outside_dir.is_dir()
+            assert (outside_dir / "main.py").is_file()
+            assert any(p["id"] == out_id for p in (await client.get("/api/projects")).json())
+
 
 
