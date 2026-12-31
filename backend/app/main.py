@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import ipaddress
+import json
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +21,107 @@ from app.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
 from app.preview_detector import PreviewProcessManager
 from app.push_service import PushNotificationService, PushSender
 from app.routers import projects, push, sessions, workspace
+
+_TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _extract_request_host(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-host", "")
+    raw = forwarded.split(",", 1)[0].strip() if forwarded.strip() else request.headers.get("host", "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end_idx = raw.find("]")
+        host = raw[1:end_idx] if end_idx != -1 else raw[1:]
+    elif raw.count(":") == 1:
+        host = raw.split(":", 1)[0]
+    else:
+        host = raw
+    return host.strip().lower().rstrip(".")
+
+
+def _classify_pwa_origin(request: Request, cfg: Settings) -> str:
+    if request.headers.get("tailscale-user-login", "").strip():
+        return "tailscale"
+
+    host = _extract_request_host(request)
+    if not host:
+        return "default"
+
+    configured_ts = cfg.tailscale_host.strip().lower().split(":", 1)[0].rstrip(".")
+    if host.endswith(".ts.net") or (configured_ts and host == configured_ts):
+        return "tailscale"
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if host.endswith((".local", ".lan", ".home.arpa")):
+            return "lan"
+        return "default"
+
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT_NET:
+        return "tailscale"
+    if not ip.is_loopback and (ip.is_private or ip.is_link_local):
+        return "lan"
+    return "default"
+
+
+def _build_manifest_bytes(
+    manifest_path: Path,
+    dist_dir: Path,
+    request: Request,
+    cfg: Settings,
+) -> bytes:
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data = parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+
+    origin_kind = _classify_pwa_origin(request, cfg)
+    fallback_name = cfg.pwa_name.strip() or "LocalPilot"
+    if origin_kind == "tailscale":
+        app_name = cfg.pwa_name_tailscale.strip() or fallback_name
+    elif origin_kind == "lan":
+        app_name = cfg.pwa_name_lan.strip() or fallback_name
+    else:
+        app_name = fallback_name
+
+    data["name"] = app_name
+    data["short_name"] = app_name
+
+    icons_dir = dist_dir / "icons"
+    if (
+        origin_kind == "lan"
+        and (icons_dir / "icon-lan-192.png").is_file()
+        and (icons_dir / "icon-lan-512.png").is_file()
+    ):
+        lan_icons = [
+            {
+                "src": "/icons/icon-lan-192.png",
+                "sizes": "192x192",
+                "type": "image/png",
+                "purpose": "any",
+            },
+            {
+                "src": "/icons/icon-lan-512.png",
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "any",
+            },
+        ]
+        if (icons_dir / "icon-lan-maskable-512.png").is_file():
+            lan_icons.append(
+                {
+                    "src": "/icons/icon-lan-maskable-512.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
+                    "purpose": "maskable",
+                }
+            )
+        data["icons"] = lan_icons
+
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
 
 
 def create_app(
@@ -86,7 +189,7 @@ def create_app(
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-        async def serve_spa(full_path: str) -> FileResponse:
+        async def serve_spa(full_path: str, request: Request) -> Response:
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API endpoint not found.")
             candidate = (dist_dir / full_path).resolve()
@@ -96,10 +199,22 @@ def create_app(
                 and candidate.is_file()
             ):
                 if full_path == "manifest.webmanifest":
-                    return FileResponse(
-                        str(candidate),
+                    payload = _build_manifest_bytes(candidate, dist_dir, request, cfg)
+                    headers = {
+                        "Cache-Control": "no-cache",
+                        "Vary": "Host, X-Forwarded-Host",
+                    }
+                    if request.method == "HEAD":
+                        return Response(
+                            status_code=200,
+                            media_type="application/manifest+json",
+                            headers={**headers, "Content-Length": str(len(payload))},
+                        )
+                    return Response(
+                        content=payload,
+                        status_code=200,
                         media_type="application/manifest+json",
-                        headers={"Cache-Control": "no-cache"},
+                        headers=headers,
                     )
                 if full_path == "sw.js":
                     return FileResponse(

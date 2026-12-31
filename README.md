@@ -12,7 +12,7 @@
 - **パストラバーサル防止**: すべてのファイル操作・コマンド作業ディレクトリを各セッションのプロジェクトディレクトリ配下に制限。
 
 ### モバイル UI・PWA・ワークスペース・プレビュー
-- **PWA 対応 & キーボード最適化**: `manifest.webmanifest`（明示的 `id` 付き）・各種アイコン・Service Worker（`/api/*` と SSE は完全バイパス）を備え、Android Chrome の「ホーム画面に追加 / アプリをインストール」でスタンドアロン動作します。`interactive-widget=resizes-content` + `visualViewport` 追従により、複数行入力中も仮想キーボードと入力欄が重なりません。
+- **PWA 対応 & キーボード最適化**: `manifest.webmanifest`（明示的 `id` 付き・接続元ごとの名前/アイコン自動切替対応）・各種アイコン・Service Worker（`/api/*` と SSE は完全バイパス）を備え、Android Chrome の「ホーム画面に追加 / アプリをインストール」でスタンドアロン動作します。LAN 接続時は `LocalPilot LAN`（エメラルドアイコン）、Tailscale 接続時は `LocalPilot TS`（ブルーアイコン）として自動区別され、`.env` で名前を自由にカスタマイズできます。`interactive-widget=resizes-content` + `visualViewport` 追従により、複数行入力中も仮想キーボードと入力欄が重なりません。
 - **シンタックスハイライト付き Diff ビューア**: `highlight.js`（15 言語）による色分け、デュアル行番号ガター、ハンク（`@@ ... @@`）折りたたみ、折り返し切替、チェックポイントごとの **復元前変更プレビュー** に対応。
 - **複数プロジェクト & 並列セッション管理**: ヘッダー左のレイヤーボタン（`WorkspaceDrawer`）から、`PROJECT_BASE_DIR` 配下への **新規作成**（`git init -b main` + 初回コミット）、既存フォルダの **フォルダ選択**（ワンタップ登録・絶対パス直接指定）、リモートリポジトリの **Git Clone** を行えます。複数セッションの並列稼働状況は `/api/events` グローバル SSE でリアルタイム確認・切替・停止できます。
 - **Tailscale / LAN ライブプレビュー連携**: `run_command` で `background: true` を指定して開発サーバー（Vite / FastAPI / Next.js 等）を起動すると、出力からポートを自動検知して `[Chat]` および `[Terminal]` に「プレビューを開く」「URL コピー」「停止」ボタンを表示します。
@@ -140,6 +140,11 @@ PROJECT_BASE_DIR=/home/user/projects
 # PREVIEW_SCHEME=http
 # BACKGROUND_STARTUP_WAIT_SEC=8
 
+# PWA 表示名（任意。LAN / Tailscale 接続元のアプリ名を自動区別）
+# PWA_NAME=LocalPilot
+# PWA_NAME_LAN=LocalPilot LAN
+# PWA_NAME_TAILSCALE=LocalPilot TS
+
 # モデル切替デフォルト（任意）
 # LLM_PLAN_MODEL=
 # LLM_AVAILABLE_MODELS=qwen2.5-coder-32b-instruct,qwen2.5-coder-7b-instruct
@@ -216,6 +221,56 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 - Android スマホ（同一 LAN 内・HTTP）: `http://<PCのローカルIP>:8000`
 - 外出先から接続する場合 / Android で PWA インストール・Web Push・音声入力を使う場合: **Tailscale** の閉域ネットワーク（Tailnet）内で HTTPS 化する **`./localpilot tailscale on`**（内部で `tailscale serve --bg --https=443 http://127.0.0.1:8000` を実行）を使用してください（Tailscale 管理画面の DNS 設定で **MagicDNS** と **HTTPS Certificates** を有効にするだけで利用できます）。**Tailscale Funnel はインターネット全体へ公開されてしまうため絶対に有効にしないでください。**
 
+### 運用例：自宅 LAN（固定 IP）＋ 外出先（Tailscale）のハイブリッド運用
+
+同じ PC 上の 1 つの LocalPilot インスタンス（SQLite / 実行中セッションは完全共有）に対して、普段はスマホの Tailscale を OFF（AdGuard DNS 維持）のまま **`http://<PC固定IP>:8000`** でアクセスし、外出先や Web Push 有効化時のみ **Tailscale HTTPS（`./localpilot tailscale on`）** を使う構成です。
+
+#### 1. Windows 11 + WSL2（`networkingMode=mirrored`）のファイアウォール設定
+
+`mirrored` モードではホスト側の Windows ファイアウォールに加え、WSL2 向けの Hyper-V ファイアウォールでも受信がブロックされます。Windows の **管理者として実行した PowerShell** で設定します。
+
+```powershell
+# 1) 自宅ネットワークが Private（プライベート）プロファイルであることを確認
+Get-NetConnectionProfile
+
+# 2) Windows ファイアウォール（ホスト側・Private 限定で TCP 8000 を許可）
+New-NetFirewallRule -DisplayName "LocalPilot (TCP 8000)" `
+  -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private
+
+# 3) Hyper-V ファイアウォール（WSL2 mirrored 側・Private 限定で TCP 8000 を許可）
+New-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000" `
+  -DisplayName "LocalPilot WSL2 (TCP 8000)" -Direction Inbound `
+  -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' `
+  -Protocol TCP -LocalPorts 8000 -Action Allow -Profiles Private
+```
+
+> **より厳格にする場合（スマホ固定 IP のみ許可）**: 上記 2 コマンドにそれぞれ `-RemoteAddress <スマホIP>` / `-RemoteAddresses <スマホIP>` を追加すると、同じ LAN 内でも指定端末以外からの接続を遮断できます。
+>
+> **ルールを削除して戻す場合**:
+> ```powershell
+> Remove-NetFirewallRule -DisplayName "LocalPilot (TCP 8000)"
+> Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000"
+> ```
+
+#### 2. 宅内 HTTP での PWA インストール・音声入力（任意）
+
+Android Chrome で `chrome://flags/#unsafely-treat-insecure-origin-as-secure` を開き、`http://<PC固定IP>:8000` を登録してブラウザを再起動すると、指定したオリジンのみ Secure Context 扱いになり、宅内固定 IP からも PWA インストールや音声入力が可能になります（通信自体は暗号化されないため、自宅 LAN 内でのみ利用してください）。
+
+#### 3. 宅内 PWA と Tailscale PWA の自動識別・名前変更
+
+`/manifest.webmanifest` は接続元に応じてアプリ名とアイコンを自動で切り替えるため、2 つの PWA を同時にインストールしてもひと目で見分けられます。
+
+| 接続元 | 既定のアプリ名 | アイコン色 |
+| --- | --- | --- |
+| 宅内 LAN（プライベート IP / `.local` 等） | `LocalPilot LAN` | エメラルド＋アンバー点 |
+| Tailscale（`.ts.net` / `100.64.0.0/10` 等） | `LocalPilot TS` | ブルー＋グリーン点 |
+| `localhost` 等 | `LocalPilot` | ブルー＋グリーン点 |
+
+- **名前をカスタマイズする場合**: `.env` で `PWA_NAME_LAN` / `PWA_NAME_TAILSCALE` / `PWA_NAME` を設定して `./localpilot restart` を実行します。
+- **すでにインストール済みの PWA に反映する場合**: Android の WebAPK キャッシュによりすぐには名前・アイコンが変わらないため、ホーム画面から既存アプリを一度アンインストールし、各 URL から再インストールしてください。
+
+> **ライブプレビュー URL**: `[Chat]` / `[Terminal]` のプレビューボタンはアクセス中のホスト名（LAN IP / Tailscale ホスト名）を自動で優先して生成するため、Tailscale OFF の宅内接続時でもそのまま開けます。
+
 ### B. 開発モード（ホットリロード）
 
 ターミナル 1（バックエンド）:
@@ -247,8 +302,8 @@ npm run dev
    - **Approve** で適用前に Git 自動チェックポイントを作成してから実行されます。
 6. `[Diff]` タブで現在の `git diff`（新規未追跡ファイル含む）と **最新チェックポイントへロールバック** ボタンの動作を確認します。
 7. `[Terminal]` タブで `run_command` の実行履歴・フル出力を確認します。`background: true` で開発サーバーを起動した場合は、`[Chat]` と `[Terminal]` に表示されるライブプレビューボタンからアクセス・停止できます。
-8. Android Chrome での PWA インストールは、`tailscale serve --bg 8000` で発行した **`https://`** URL を開いた上で、メニューから「ホーム画面に追加 / アプリをインストール」（またはヘッダーのインストールアイコン）を実行してください。
-   - **補足**: ブラウザ仕様上、`http://<IP>:8000` や `http://<host>.ts.net:8000` のような平文 HTTP 環境では、Android Chrome に **「このアプリはインストールできません」** と表示され、Service Worker・Web Push・マイク音声入力も制限されます。
+8. Android Chrome での PWA インストールは、`./localpilot tailscale on` で発行した **`https://`** URL を開いた上で、メニューから「ホーム画面に追加 / アプリをインストール」（またはヘッダーのインストールアイコン）を実行してください。
+   - **補足**: ブラウザ仕様上、`http://<IP>:8000` や `http://<host>.ts.net:8000` のような平文 HTTP 環境では、Android Chrome に **「このアプリはインストールできません」** と表示され、Service Worker・Web Push・マイク音声入力も制限されます（自宅 LAN のみ PWA 化したい場合は上記「運用例：宅内 HTTP での PWA インストール」の Chrome フラグを参照）。
 9. 実行中や承認待ちの状態でスマホのブラウザをリロードしても、状態・メッセージ・承認カードが復元されることを確認できます。
 10. ヘッダー右の設定ボタン（`SettingsModal`）から、以下を確認できます。
     - **モデル動的切り替え**: Strata の `/models` から取得したモデル一覧を選び、Execute 用 / Plan 用モデルを切り替えます。
@@ -279,4 +334,7 @@ npm run build
 ## セキュリティ上の注意
 
 - LocalPilot にはユーザー認証機能が含まれていません。**インターネットへ直接公開せず**、必ず自宅 LAN または Tailscale 等の閉域ネットワーク内でのみ利用してください（**Tailscale Funnel は無効のまま**にし、HTTPS 化が必要な場合は自分の Tailnet 内に限定される `tailscale serve` のみを使用してください）。
+- Windows ファイアウォールおよび Hyper-V ファイアウォールは **`Private` プロファイル限定** で登録し、ルーターのポート開放（ポートフォワーディング）を行わない限りインターネットや公衆 Wi-Fi（`Public`）からはアクセスできません。
+- ただし同じ自宅 LAN に接続された他の端末からは `http://<PC固定IP>:8000` へ到達できるため、来客・信頼できない端末はゲスト Wi-Fi 等に分離するか、ファイアウォールルールに `-RemoteAddress` / `-RemoteAddresses` を追加して操作用スマホの固定 IP のみ許可することを推奨します。
+- Android Chrome の `chrome://flags/#unsafely-treat-insecure-origin-as-secure` は**明示的に登録したオリジン（例: `http://<PC固定IP>:8000`）のみ**を対象とし、他サイトのセキュリティには影響しません。
 - `edit_file` / `run_command` の承認カードは実行前に内容を必ず確認し、警告バナーが表示されたコマンドは慎重に判断してください。

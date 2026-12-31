@@ -2,13 +2,21 @@ import { Copy, ExternalLink, Square } from "lucide-react";
 import type { PreviewUrlItem } from "../types";
 
 export function resolvePreviewUrl(item: PreviewUrlItem): string {
+  const scheme = item.scheme === "https" ? "https" : "http";
+  const path = item.path?.startsWith("/") ? item.path : `/${item.path ?? ""}`;
+  const rawHost = typeof window !== "undefined" ? window.location.hostname.trim() : "";
+  const bareHost = rawHost.replace(/^\[|\]$/g, "").toLowerCase();
+  const isLoopback =
+    !bareHost || bareHost === "localhost" || bareHost === "127.0.0.1" || bareHost === "::1";
+
+  if (!isLoopback) {
+    const formattedHost = bareHost.includes(":") ? `[${bareHost}]` : rawHost;
+    return `${scheme}://${formattedHost}:${item.port}${path}`;
+  }
   if (item.url && item.url.trim()) {
     return item.url.trim();
   }
-  const scheme = item.scheme === "https" ? "https" : "http";
-  const host = window.location.hostname || "localhost";
-  const path = item.path?.startsWith("/") ? item.path : `/${item.path ?? ""}`;
-  return `${scheme}://${host}:${item.port}${path}`;
+  return `${scheme}://localhost:${item.port}${path}`;
 }
 
 interface PreviewCardProps {

@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     # Live preview & workspace projects
     tailscale_host: str = Field(default="")
     preview_scheme: str = Field(default="http")
+    pwa_name: str = Field(default="LocalPilot")
+    pwa_name_lan: str = Field(default="LocalPilot LAN")
+    pwa_name_tailscale: str = Field(default="LocalPilot TS")
     project_base_dir: str = Field(default="")
     allowed_project_roots: str = Field(default="")
     background_startup_wait_sec: float = Field(default=8.0)

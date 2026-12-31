@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -293,7 +294,7 @@ async def test_pwa_manifest_and_sw_headers(make_settings, tmp_path: Path) -> Non
     dist_dir.mkdir()
     (dist_dir / "index.html").write_text("<!doctype html><title>LocalPilot</title>", encoding="utf-8")
     (dist_dir / "manifest.webmanifest").write_text('{"id":"/","name":"LocalPilot"}', encoding="utf-8")
-    (dist_dir / "sw.js").write_text('const CACHE_NAME = "localpilot-v4";', encoding="utf-8")
+    (dist_dir / "sw.js").write_text('const CACHE_NAME = "localpilot-v5";', encoding="utf-8")
 
     settings = make_settings(
         target_project_dir="",
@@ -308,9 +309,128 @@ async def test_pwa_manifest_and_sw_headers(make_settings, tmp_path: Path) -> Non
             assert head_manifest.status_code == 200
             assert "application/manifest+json" in head_manifest.headers.get("content-type", "")
             assert head_manifest.headers.get("cache-control") == "no-cache"
+            assert "Host" in head_manifest.headers.get("vary", "")
+            assert head_manifest.content == b""
 
             sw_resp = await client.get("/sw.js")
             assert sw_resp.status_code == 200
             assert sw_resp.headers.get("cache-control") == "no-cache"
             assert sw_resp.headers.get("service-worker-allowed") == "/"
+
+
+async def test_pwa_manifest_origin_variants(make_settings, tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    icons_dir = dist_dir / "icons"
+    icons_dir.mkdir(parents=True)
+    default_icons = [
+        {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    ]
+    (dist_dir / "index.html").write_text("<!doctype html><title>LocalPilot</title>", encoding="utf-8")
+    (dist_dir / "manifest.webmanifest").write_text(
+        json.dumps({"id": "/", "name": "LocalPilot", "short_name": "LocalPilot", "icons": default_icons}),
+        encoding="utf-8",
+    )
+    for name in ("icon-lan-192.png", "icon-lan-512.png", "icon-lan-maskable-512.png"):
+        (icons_dir / name).write_bytes(b"png")
+
+    settings = make_settings(
+        target_project_dir="",
+        project_base_dir=str(tmp_path),
+        frontend_dist_dir=str(dist_dir),
+    )
+    app = create_app(settings=settings, llm_client=FakeLLMClient([]))
+
+    async with LifespanManager(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Loopback -> default
+            r_local = await client.get("/manifest.webmanifest", headers={"Host": "127.0.0.1:8000"})
+            assert r_local.status_code == 200
+            d_local = r_local.json()
+            assert d_local["name"] == "LocalPilot"
+            assert d_local["short_name"] == "LocalPilot"
+            assert [i["src"] for i in d_local["icons"]] == ["/icons/icon-192.png", "/icons/icon-512.png"]
+
+            # LAN private IP -> LocalPilot LAN + emerald icons
+            r_lan = await client.get("/manifest.webmanifest", headers={"Host": "192.168.1.25:8000"})
+            assert r_lan.status_code == 200
+            d_lan = r_lan.json()
+            assert d_lan["name"] == "LocalPilot LAN"
+            assert d_lan["short_name"] == "LocalPilot LAN"
+            assert [i["src"] for i in d_lan["icons"]] == [
+                "/icons/icon-lan-192.png",
+                "/icons/icon-lan-512.png",
+                "/icons/icon-lan-maskable-512.png",
+            ]
+
+            # Tailscale via X-Forwarded-Host -> LocalPilot TS + default icons
+            r_ts_xfh = await client.get(
+                "/manifest.webmanifest",
+                headers={"Host": "127.0.0.1:8000", "X-Forwarded-Host": "ruby.tail1234.ts.net"},
+            )
+            assert r_ts_xfh.status_code == 200
+            d_ts_xfh = r_ts_xfh.json()
+            assert d_ts_xfh["name"] == "LocalPilot TS"
+            assert d_ts_xfh["short_name"] == "LocalPilot TS"
+            assert [i["src"] for i in d_ts_xfh["icons"]] == ["/icons/icon-192.png", "/icons/icon-512.png"]
+
+            # Tailscale via Tailscale-User-Login header -> LocalPilot TS
+            r_ts_hdr = await client.get(
+                "/manifest.webmanifest",
+                headers={"Host": "192.168.1.25:8000", "Tailscale-User-Login": "user@example.com"},
+            )
+            assert r_ts_hdr.status_code == 200
+            assert r_ts_hdr.json()["name"] == "LocalPilot TS"
+
+            # Tailscale via CGNAT IPv4 -> LocalPilot TS
+            r_ts_ip = await client.get("/manifest.webmanifest", headers={"Host": "100.67.4.7:8000"})
+            assert r_ts_ip.status_code == 200
+            assert r_ts_ip.json()["name"] == "LocalPilot TS"
+
+            # HEAD matches content length and empty body
+            h_lan = await client.head("/manifest.webmanifest", headers={"Host": "192.168.1.25:8000"})
+            assert h_lan.status_code == 200
+            assert "application/manifest+json" in h_lan.headers.get("content-type", "")
+            assert h_lan.headers.get("cache-control") == "no-cache"
+            assert "Host" in h_lan.headers.get("vary", "")
+            assert int(h_lan.headers.get("content-length", "0")) == len(r_lan.content)
+            assert h_lan.content == b""
+
+
+async def test_pwa_manifest_custom_names_and_missing_lan_icons(make_settings, tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    default_icons = [
+        {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    ]
+    (dist_dir / "index.html").write_text("<!doctype html><title>LP</title>", encoding="utf-8")
+    (dist_dir / "manifest.webmanifest").write_text(
+        json.dumps({"id": "/", "name": "LocalPilot", "icons": default_icons}),
+        encoding="utf-8",
+    )
+
+    settings = make_settings(
+        target_project_dir="",
+        project_base_dir=str(tmp_path),
+        frontend_dist_dir=str(dist_dir),
+        pwa_name="LP Main",
+        pwa_name_lan="LP Home",
+        pwa_name_tailscale="LP Remote",
+    )
+    app = create_app(settings=settings, llm_client=FakeLLMClient([]))
+
+    async with LifespanManager(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_def = await client.get("/manifest.webmanifest", headers={"Host": "127.0.0.1:8000"})
+            assert r_def.json()["name"] == "LP Main"
+
+            r_lan = await client.get("/manifest.webmanifest", headers={"Host": "192.168.10.5:8000"})
+            d_lan = r_lan.json()
+            assert d_lan["name"] == "LP Home"
+            # Missing LAN icon files fall back safely to manifest's original icons
+            assert [i["src"] for i in d_lan["icons"]] == ["/icons/icon-192.png"]
+
+            r_ts = await client.get("/manifest.webmanifest", headers={"Host": "pc.tailnet.ts.net"})
+            assert r_ts.json()["name"] == "LP Remote"
+
 
