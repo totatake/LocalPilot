@@ -228,3 +228,18 @@ Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000"
 | `Exceeded maximum agent steps (...)` で停止 | 既存ファイルや履歴は保持されています。エラーバナーの **「続きを実行（Execute 再開）」** でそのまま再開できます。恒常的に増やす場合は設定モーダルの「エージェント実行上限（最大ステップ数）」または `.env` の `MAX_AGENT_STEPS`（既定 `80`）を変更してください。 |
 | フォルダ削除で `409` が出る | 対象ディレクトリで実行中セッションまたはバックグラウンドプレビューが稼働中。停止してから再実行する。 |
 | 不要な LAN HTTPS を戻したい | `./localpilot tls off` を実行し、管理者 PowerShell で `Remove-NetFirewallRule -DisplayName "LocalPilot HTTPS (TCP 8443)"` と `Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8443"` を実行する。 |
+
+## 大きなコンテキストウィンドウを活用する
+
+既定では保守的な値(圧縮しきい値 24,000 文字、`read_file` 200 行など)で動作します。
+長コンテキストのモデル(例: 512K トークン)を使う場合は `.env` に窓サイズを設定します。
+
+```
+LLM_CONTEXT_WINDOW_TOKENS=524288
+```
+
+- 圧縮しきい値 = 窓 × 約3文字/トークン × `CONTEXT_COMPRESS_WINDOW_RATIO`(既定 0.6)。512K なら約 94 万文字。
+- `read_file` / `list_files` / `grep_search` の既定件数と `run_command` の末尾行数は、窓 32K あたり ×1(最大 ×16)で拡大。
+- `CONTEXT_COMPRESS_CHAR_THRESHOLD` を明示した場合はそちらが優先されます。
+- `LLM_TIMEOUT_SEC` の既定は 600 秒。履歴が大きいと先頭処理が遅くなるため、必要なら延ばしてください。
+- サーバー側(Strata)の n_ctx が実際に同じ値かも確認してください。VRAM と速度のトレードオフがあります。

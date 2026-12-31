@@ -160,7 +160,7 @@ class ContextCompressor:
             uncompressed_messages=len(uncompressed),
             compressed_messages=compressed_count,
             estimated_chars=estimated,
-            threshold_chars=self.settings.context_compress_char_threshold,
+            threshold_chars=self.settings.effective_compress_char_threshold,
             has_summary=bool(session.context_summary.strip()),
             context_summary=session.context_summary,
             compress_enabled=self.settings.context_compress_enabled,
@@ -196,7 +196,7 @@ class ContextCompressor:
                 )
             if (
                 len(uncompressed) < self.settings.context_compress_min_messages
-                or before_chars < self.settings.context_compress_char_threshold
+                or before_chars < self.settings.effective_compress_char_threshold
             ):
                 return CompressContextResponse(
                     compressed=False,

@@ -592,7 +592,7 @@ class SessionManager:
             session_id=session_id,
             approval_id=approval.id,
             preview=preview,
-            tail_lines=self.settings.command_output_tail_lines,
+            tail_lines=self.settings.effective_command_tail_lines,
             preview_manager=self.preview_manager,
             tailscale_host=self.settings.tailscale_host,
             preview_scheme=self.settings.preview_scheme,
@@ -781,12 +781,13 @@ class SessionManager:
                 )
                 continue
 
+            sc = self.settings.context_scale
             if tc.name == "list_files":
                 result_text = list_files(
                     target_root,
                     path=str(args.get("path", ".")),
                     max_depth=int(args.get("max_depth", 4)),
-                    limit=int(args.get("limit", 200)),
+                    limit=int(args.get("limit", 200 * sc)),
                 )
                 await self._emit_tool_result(session_id, tc.id, tc.name, result_text)
 
@@ -797,7 +798,7 @@ class SessionManager:
                     path=str(args.get("path", ".")),
                     glob=args.get("glob"),
                     case_sensitive=bool(args.get("case_sensitive", True)),
-                    max_results=int(args.get("max_results", 100)),
+                    max_results=int(args.get("max_results", 100 * sc)),
                 )
                 await self._emit_tool_result(session_id, tc.id, tc.name, result_text)
 
@@ -806,7 +807,8 @@ class SessionManager:
                     target_root,
                     path=str(args.get("path", "")),
                     start_line=int(args.get("start_line", 1)),
-                    end_line=int(args.get("end_line", 200)),
+                    end_line=int(args.get("end_line", 200 * sc)),
+                    max_lines=500 * sc,
                 )
                 await self._emit_tool_result(session_id, tc.id, tc.name, result_text)
 

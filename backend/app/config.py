@@ -46,7 +46,9 @@ class Settings(BaseSettings):
     # Agent & tool execution tuning
     llm_stream: bool = Field(default=True)
     llm_temperature: float = Field(default=0.2)
-    llm_timeout_sec: float = Field(default=180.0)
+    llm_timeout_sec: float = Field(default=600.0)
+    # Model context window in tokens (0 = unknown -> conservative legacy defaults).
+    llm_context_window_tokens: int = Field(default=0)
     command_timeout_sec: float = Field(default=60.0)
     command_output_tail_lines: int = Field(default=100)
     max_agent_steps: int = Field(default=80)
@@ -69,7 +71,9 @@ class Settings(BaseSettings):
     llm_available_models: str = Field(default="")
 
     context_compress_enabled: bool = Field(default=True)
-    context_compress_char_threshold: int = Field(default=24000)
+    # None = derive from llm_context_window_tokens (or 24000 when unknown).
+    context_compress_char_threshold: int | None = Field(default=None)
+    context_compress_window_ratio: float = Field(default=0.6)
     context_compress_min_messages: int = Field(default=12)
     context_compress_keep_recent: int = Field(default=6)
 
@@ -81,6 +85,27 @@ class Settings(BaseSettings):
     vapid_public_key: str = Field(default="")
     vapid_private_key: str = Field(default="")
     vapid_subject: str = Field(default="mailto:localpilot@localhost")
+
+    @property
+    def context_scale(self) -> int:
+        """Multiplier for tool output defaults, 1 (<=32K window) .. 16 (>=512K)."""
+        if self.llm_context_window_tokens <= 0:
+            return 1
+        return max(1, min(16, self.llm_context_window_tokens // 32768))
+
+    @property
+    def effective_compress_char_threshold(self) -> int:
+        if self.context_compress_char_threshold is not None:
+            return max(1, self.context_compress_char_threshold)
+        if self.llm_context_window_tokens > 0:
+            ratio = min(0.95, max(0.1, self.context_compress_window_ratio))
+            # ~3 characters per token (conservative for Japanese and code).
+            return max(24000, int(self.llm_context_window_tokens * 3 * ratio))
+        return 24000
+
+    @property
+    def effective_command_tail_lines(self) -> int:
+        return self.command_output_tail_lines * self.context_scale
 
     @property
     def has_target_project_dir(self) -> bool:

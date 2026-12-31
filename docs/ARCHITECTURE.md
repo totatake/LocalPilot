@@ -383,3 +383,7 @@ erDiagram
    - ディレクトリ削除は `confirm_name` 完全一致、slug 検証、`is_symlink()` 先行判定、`PROJECT_BASE_DIR` 直下チェック、システム/ホーム/LocalPilot 本体/データ領域の保護、実行中セッション・稼働中プレビューのブロック（`409`）を多層適用。
 4. **Git URL 検証**: クローン時は `https://` / `http://` / `ssh://` / SCP 形式のみ許可し、`file://` や `-` 始まりオプションインジェクションを拒否。
 5. **コマンド実行の透明性**: すべての `run_command` は実行前に承認カードで全文・警告を表示し、サブプロセスは `exec` 形式とタイムアウト制御で扱う。
+
+## コンテキスト窓スケーリング
+
+`Settings.context_scale` / `effective_compress_char_threshold` / `effective_command_tail_lines` が `LLM_CONTEXT_WINDOW_TOKENS` から圧縮しきい値とツール出力上限を導出する。未設定(0)時は従来の保守的な既定値。明示設定は常に優先。

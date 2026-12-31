@@ -67,7 +67,7 @@ def list_files(
     root = target_root.resolve()
     spec = _load_ignore_spec(root)
     max_depth = max(1, min(int(max_depth), 10))
-    limit = max(1, min(int(limit), 1000))
+    limit = max(1, min(int(limit), 10000))
 
     entries: list[str] = []
     truncated = False
@@ -190,7 +190,7 @@ async def grep_search(
         return f"Error: {exc}"
 
     root = target_root.resolve()
-    max_results = max(1, min(int(max_results), 500))
+    max_results = max(1, min(int(max_results), 5000))
 
     rg_bin = None if force_python_fallback else shutil.which("rg")
     if rg_bin:
@@ -242,6 +242,7 @@ def read_file(
     path: str,
     start_line: int = 1,
     end_line: int = 200,
+    max_lines: int = MAX_READ_LINES_PER_CALL,
 ) -> str:
     """Read 1-based inclusive line slice from a text file."""
     try:
@@ -267,8 +268,8 @@ def read_file(
     start = max(1, int(start_line))
     end = max(start, int(end_line))
     capped = False
-    if end - start + 1 > MAX_READ_LINES_PER_CALL:
-        end = start + MAX_READ_LINES_PER_CALL - 1
+    if end - start + 1 > max_lines:
+        end = start + max_lines - 1
         capped = True
 
     rel = relative_posix(target_root, file_path)
@@ -281,6 +282,6 @@ def read_file(
     numbered = [f"{lineno:4d} | {lines[lineno - 1]}" for lineno in range(start, actual_end + 1)]
     header = f"{rel} (lines {start}-{actual_end} of {total_lines}"
     if capped and actual_end < total_lines:
-        header += f", capped at {MAX_READ_LINES_PER_CALL} lines per read"
+        header += f", capped at {max_lines} lines per read"
     header += "):"
     return header + "\n" + "\n".join(numbered)
