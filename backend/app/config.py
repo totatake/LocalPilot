@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     # Server & database settings
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8000)
+    https_enabled: bool = Field(default=False)
+    https_host: str = Field(default="0.0.0.0")
+    https_port: int = Field(default=8443)
+    tls_cert_file: str = Field(default="")
+    tls_key_file: str = Field(default="")
+    tls_ca_cert_file: str = Field(default="")
+    tls_lan_host: str = Field(default="")
     database_path: str = Field(default="./backend/data/local_pilot.db")
     data_dir: str = Field(default="./backend/data")
     cors_origins: str = Field(default="*")
@@ -92,6 +99,40 @@ class Settings(BaseSettings):
     @property
     def data_dir_path(self) -> Path:
         return Path(self.data_dir).expanduser().resolve()
+
+    @property
+    def certs_dir_path(self) -> Path:
+        return self.data_dir_path / "certs"
+
+    @property
+    def tls_ca_cert_path(self) -> Path:
+        raw = self.tls_ca_cert_file.strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+        return self.certs_dir_path / "localpilot-ca.crt"
+
+    @property
+    def tls_cert_path(self) -> Path:
+        raw = self.tls_cert_file.strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+        return self.certs_dir_path / "localpilot-server.crt"
+
+    @property
+    def tls_key_path(self) -> Path:
+        raw = self.tls_key_file.strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+        return self.certs_dir_path / "localpilot-server.key"
+
+    @property
+    def is_https_configured(self) -> bool:
+        return (
+            self.https_enabled
+            and self.https_port > 0
+            and self.tls_cert_path.is_file()
+            and self.tls_key_path.is_file()
+        )
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from app.agent.session_manager import SessionManager
 from app.config import Settings
@@ -94,6 +94,37 @@ async def health(request: Request) -> HealthResponse:
         project_count=len(projects),
         stt_available=bool(settings.stt_base_url.strip()),
         push_enabled=bool(push_service and push_service.enabled),
+        https_enabled=settings.is_https_configured,
+        https_port=settings.https_port if settings.is_https_configured else None,
+    )
+
+
+@router.get("/tls/ca.crt")
+async def download_ca_cert(request: Request) -> FileResponse:
+    """Serve the public LocalPilot root CA certificate (never serves private keys)."""
+    settings, _, _, _, _ = _get_deps(request)
+    ca_path = settings.tls_ca_cert_path
+    if not ca_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Local CA certificate not found. Run './localpilot tls init <LAN_IP>' first.",
+        )
+    try:
+        pem_text = ca_path.read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Unable to read CA certificate: {exc}") from exc
+
+    if "-----BEGIN CERTIFICATE-----" not in pem_text or "PRIVATE KEY" in pem_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Configured TLS CA path does not contain a public X.509 certificate.",
+        )
+
+    return FileResponse(
+        str(ca_path),
+        media_type="application/x-x509-ca-cert",
+        filename="localpilot-ca.crt",
+        headers={"Cache-Control": "no-cache"},
     )
 
 

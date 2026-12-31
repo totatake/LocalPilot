@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import stat
 import subprocess
 import urllib.request
@@ -44,7 +45,7 @@ def _run_cli(
 def test_cli_help_lists_core_commands() -> None:
     res = _run_cli("help")
     assert res.returncode == 0
-    for cmd in ("setup", "start", "stop", "update", "tailscale", "link", "service"):
+    for cmd in ("setup", "start", "stop", "update", "tailscale", "tls", "link", "service"):
         assert cmd in res.stdout
 
 
@@ -172,3 +173,100 @@ exit 0
     assert "serve status" in calls
     assert "serve --https=443 off" in calls
     assert "funnel" not in calls.lower()
+
+
+def test_cli_tls_init_dual_http_https_and_off(tmp_path: Path) -> None:
+    http_port = _find_free_port()
+    https_port = _find_free_port()
+    while https_port == http_port:
+        https_port = _find_free_port()
+
+    base_dir = tmp_path / "projects"
+    data_dir = tmp_path / "data"
+    base_dir.mkdir()
+    data_dir.mkdir()
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "HOST=0.0.0.0",
+                f"PORT={http_port}",
+                f"DATA_DIR={data_dir}",
+                f"DATABASE_PATH={data_dir / 'test.db'}",
+                f"PROJECT_BASE_DIR={base_dir}",
+                "LLM_BASE_URL=http://127.0.0.1:19998/v1",
+                "LLM_MODEL=cli-test-model",
+                "TAILSCALE_SERVE=false",
+                "PUSH_ENABLED=false",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    try:
+        init_res = _run_cli(
+            "tls",
+            "init",
+            "127.0.0.1",
+            "--port",
+            str(https_port),
+            "--http-local-only",
+            env_file=env_file,
+            timeout=30.0,
+        )
+        assert init_res.returncode == 0, f"stdout={init_res.stdout}\nstderr={init_res.stderr}"
+        assert "LAN HTTPS certificates ready" in init_res.stdout
+        assert "HOST=127.0.0.1" in env_file.read_text(encoding="utf-8")
+
+        ca_file = data_dir / "certs" / "localpilot-ca.crt"
+        assert ca_file.is_file()
+
+        started = _run_cli("start", env_file=env_file, timeout=30.0)
+        assert started.returncode == 0, f"stdout={started.stdout}\nstderr={started.stderr}"
+        assert f"https://127.0.0.1:{https_port}/" in started.stdout
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/api/health", timeout=3.0) as r:
+            assert r.status == 200
+            h_http = json.loads(r.read().decode("utf-8"))
+            assert h_http["ok"] is True
+            assert h_http["https_enabled"] is True
+            assert h_http["https_port"] == https_port
+
+        ssl_ctx = ssl.create_default_context(cafile=str(ca_file))
+        with urllib.request.urlopen(
+            f"https://127.0.0.1:{https_port}/api/health", context=ssl_ctx, timeout=3.0
+        ) as r_tls:
+            assert r_tls.status == 200
+            h_https = json.loads(r_tls.read().decode("utf-8"))
+            assert h_https["ok"] is True
+            assert h_https["https_enabled"] is True
+
+        with urllib.request.urlopen(
+            f"https://127.0.0.1:{https_port}/api/tls/ca.crt", context=ssl_ctx, timeout=3.0
+        ) as r_ca:
+            assert r_ca.status == 200
+            assert r_ca.read() == ca_file.read_bytes()
+
+        tls_st = _run_cli("tls", "status", env_file=env_file, timeout=15.0)
+        assert tls_st.returncode == 0, tls_st.stderr
+        assert "ENABLED" in tls_st.stdout
+        assert "LocalPilot Local CA" in tls_st.stdout
+
+        st = _run_cli("status", env_file=env_file, timeout=15.0)
+        assert st.returncode == 0, st.stderr
+        assert "LAN HTTPS" in st.stdout
+        assert "https=True" in st.stdout
+
+        off_res = _run_cli("tls", "off", env_file=env_file, timeout=30.0)
+        assert off_res.returncode == 0, off_res.stderr
+        assert "HTTPS_ENABLED=false" in env_file.read_text(encoding="utf-8")
+        with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/api/health", timeout=3.0) as r2:
+            assert r2.status == 200
+            assert json.loads(r2.read().decode("utf-8"))["https_enabled"] is False
+    finally:
+        stopped = _run_cli("stop", env_file=env_file, timeout=15.0)
+        assert stopped.returncode == 0, stopped.stderr
+        assert not (data_dir / "localpilot.pid").exists()
+

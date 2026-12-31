@@ -335,3 +335,5 @@ class HealthResponse(BaseModel):
     project_count: int = 0
     stt_available: bool = False
     push_enabled: bool = False
+    https_enabled: bool = False
+    https_port: int | None = None

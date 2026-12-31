@@ -31,7 +31,7 @@
 
 ```text
 LocalPilot/
-├── localpilot                   # 統合管理CLI（setup / start / stop / update / tailscale / link / service）
+├── localpilot                   # 統合管理CLI（setup / start / stop / update / tailscale / tls / link / service）
 ├── .env.example
 ├── .gitignore
 ├── README.md
@@ -42,6 +42,8 @@ LocalPilot/
 │   ├── pytest.ini
 │   ├── app/
 │   │   ├── main.py              # FastAPI エントリポイント・PWA/SPA静的配信
+│   │   ├── server.py            # 単一プロセス HTTP + 任意 LAN HTTPS ランナー
+│   │   ├── tls_manager.py       # 内蔵ローカル CA / サーバー証明書生成・確認
 │   │   ├── config.py            # .env 読み込み
 │   │   ├── db.py                # aiosqlite（WALモード）・自動マイグレーション・CRUD
 │   │   ├── models.py            # Enum / Pydantic DTO
@@ -101,11 +103,12 @@ cd ~/LocalPilot
 
 ```bash
 ./localpilot start              # 差分があれば自動ビルド/依存更新してバックグラウンド起動（TAILSCALE_SERVE=true ならHTTPS設定も自動実行）
-./localpilot status             # PID・ヘルスチェック・モデル接続・Tailscale Serve 状態を表示
+./localpilot status             # PID・ヘルスチェック・モデル接続・LAN HTTPS・Tailscale Serve 状態を表示
 ./localpilot logs -f            # ログをリアルタイム表示
 ./localpilot stop               # バックグラウンドサーバーを停止（--tailscale-off で Serve も解除）
 ./localpilot update             # git pull --ff-only → 依存更新 → 差分時のみフロントエンド再ビルド → 稼働中なら再起動
 ./localpilot tailscale on       # Tailnet 限定 HTTPS を有効化（off / status も可。Funnel は使いません）
+./localpilot tls init <LAN_IP>  # 内蔵ローカル CA と LAN HTTPS（既定 8443）を有効化（status / off も可）
 ./localpilot service install    # 任意: WSL2 の systemd --user 自動起動サービスを登録
 ```
 
@@ -139,6 +142,15 @@ PROJECT_BASE_DIR=/home/user/projects
 # TAILSCALE_HOST=my-pc.tailxxxx.ts.net
 # PREVIEW_SCHEME=http
 # BACKGROUND_STARTUP_WAIT_SEC=8
+
+# LAN HTTPS（内蔵ローカル CA・任意。./localpilot tls init <LAN_IP> で自動設定）
+# HTTPS_ENABLED=false
+# HTTPS_HOST=0.0.0.0
+# HTTPS_PORT=8443
+# TLS_CERT_FILE=
+# TLS_KEY_FILE=
+# TLS_CA_CERT_FILE=
+# TLS_LAN_HOST=
 
 # PWA 表示名（任意。LAN / Tailscale 接続元のアプリ名を自動区別）
 # PWA_NAME=LocalPilot
@@ -223,40 +235,69 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 
 ### 運用例：自宅 LAN（固定 IP）＋ 外出先（Tailscale）のハイブリッド運用
 
-同じ PC 上の 1 つの LocalPilot インスタンス（SQLite / 実行中セッションは完全共有）に対して、普段はスマホの Tailscale を OFF（AdGuard DNS 維持）のまま **`http://<PC固定IP>:8000`** でアクセスし、外出先や Web Push 有効化時のみ **Tailscale HTTPS（`./localpilot tailscale on`）** を使う構成です。
+同じ PC 上の 1 つの LocalPilot インスタンス（SQLite / 実行中セッションは完全共有）に対して、普段はスマホの Tailscale を OFF（AdGuard DNS 維持）のまま **`https://<PC固定IP>:8443`**（内蔵ローカル CA）でアクセスし、外出先のみ **Tailscale HTTPS（`./localpilot tailscale on`）** を使う構成です。
 
-#### 1. Windows 11 + WSL2（`networkingMode=mirrored`）のファイアウォール設定
+#### 1. 内蔵ローカル CA と LAN HTTPS（`8443`）の有効化（推奨）
 
-`mirrored` モードではホスト側の Windows ファイアウォールに加え、WSL2 向けの Hyper-V ファイアウォールでも受信がブロックされます。Windows の **管理者として実行した PowerShell** で設定します。
+外部ツール（`mkcert` / `Caddy` 等）を追加せず、LocalPilot 自身のコマンドだけでローカル CA 証明書とサーバー証明書を作成し、単一プロセス内で HTTP（`127.0.0.1:8000`：Tailscale Serve 用）と HTTPS（`0.0.0.0:8443`：宅内 LAN 用）を同時待ち受けできます。
+
+```bash
+cd ~/LocalPilot
+./localpilot tls init <PC固定IP>
+./localpilot start
+```
+
+> 証明書は `backend/data/certs/`（Git 管理外）に作成され、秘密鍵は `chmod 600` で保護されます（CA 有効期限 10 年、サーバー証明書 約 2 年）。
+
+#### 2. Windows 11 + WSL2（`networkingMode=mirrored`）のファイアウォール設定
+
+`mirrored` モードではホスト側の Windows ファイアウォールに加え、WSL2 向けの Hyper-V ファイアウォールでも受信がブロックされます。Windows の **管理者として実行した PowerShell** で TCP `8443`（および CA 証明書取得時に一時的に使う場合は TCP `8000`）を許可します。
 
 ```powershell
 # 1) 自宅ネットワークが Private（プライベート）プロファイルであることを確認
 Get-NetConnectionProfile
 
-# 2) Windows ファイアウォール（ホスト側・Private 限定で TCP 8000 を許可）
-New-NetFirewallRule -DisplayName "LocalPilot (TCP 8000)" `
-  -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private
+# 2) Windows ファイアウォール（ホスト側・Private 限定で TCP 8443 を許可）
+New-NetFirewallRule -DisplayName "LocalPilot HTTPS (TCP 8443)" `
+  -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow -Profile Private
 
-# 3) Hyper-V ファイアウォール（WSL2 mirrored 側・Private 限定で TCP 8000 を許可）
-New-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000" `
-  -DisplayName "LocalPilot WSL2 (TCP 8000)" -Direction Inbound `
+# 3) Hyper-V ファイアウォール（WSL2 mirrored 側・Private 限定で TCP 8443 を許可）
+New-NetFirewallHyperVRule -Name "LocalPilot-WSL-8443" `
+  -DisplayName "LocalPilot WSL2 HTTPS (TCP 8443)" -Direction Inbound `
   -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' `
-  -Protocol TCP -LocalPorts 8000 -Action Allow -Profiles Private
+  -Protocol TCP -LocalPorts 8443 -Action Allow -Profiles Private
 ```
 
 > **より厳格にする場合（スマホ固定 IP のみ許可）**: 上記 2 コマンドにそれぞれ `-RemoteAddress <スマホIP>` / `-RemoteAddresses <スマホIP>` を追加すると、同じ LAN 内でも指定端末以外からの接続を遮断できます。
->
-> **ルールを削除して戻す場合**:
-> ```powershell
-> Remove-NetFirewallRule -DisplayName "LocalPilot (TCP 8000)"
-> Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000"
-> ```
 
-#### 2. 宅内 HTTP での PWA インストール・音声入力（任意）
+#### 3. Android に CA 証明書を 1 回だけ登録する
 
-Android Chrome で `chrome://flags/#unsafely-treat-insecure-origin-as-secure` を開き、`http://<PC固定IP>:8000` を登録してブラウザを再起動すると、指定したオリジンのみ Secure Context 扱いになり、宅内固定 IP からも PWA インストールや音声入力が可能になります（通信自体は暗号化されないため、自宅 LAN 内でのみ利用してください）。
+1. スマホの Chrome で `http://<PC固定IP>:8000/api/tls/ca.crt`（または警告画面から続行して `https://<PC固定IP>:8443/api/tls/ca.crt`）を開き、公開 CA 証明書 `localpilot-ca.crt` をダウンロードします。
+2. Android の **「設定 → セキュリティとプライバシー → その他のセキュリティ設定 → 暗号化と認証情報 → 証明書をインストール → CA 証明書」** → **「とにかくインストール」** → ダウンロードした `localpilot-ca.crt` を選択します。
+3. スマホの Chrome で **`https://<PC固定IP>:8443`** を開き、警告が出ないことを確認してから **「アプリをインストール」** を実行します（アドレスバーなしの完全スタンドアロン PWA になり、音声入力・URL コピー・Web Push もフル動作します）。
 
-#### 3. 宅内 PWA と Tailscale PWA の自動識別・名前変更
+> **Android の表示について**: ユーザー CA 証明書を追加すると OS 仕様で通知・クイック設定に「ネットワークが監視されている可能性があります」と表示されますが、自作 CA のため実害はありません。不要になったら「設定 → 信頼できる認証情報 → ユーザー」からいつでも削除できます。
+
+#### 4. 仕上げ：LAN 側の平文 HTTP `8000` を閉じる（よりセキュアにする場合）
+
+`https://<PC固定IP>:8443` が問題なく開けたら、**LAN 向けの `8000` は不要**です。PC 内部の `tailscale serve` 用に `127.0.0.1:8000` だけ残し、LAN 側の平文 HTTP と FW ルールを閉じるとより安全です。
+
+```bash
+# WSL2 側: HOST=127.0.0.1 に変更して再起動
+./localpilot tls init <PC固定IP> --http-local-only
+```
+
+```powershell
+# Windows 側（管理者 PowerShell）: TCP 8000 のルールを削除
+Remove-NetFirewallRule -DisplayName "LocalPilot (TCP 8000)"
+Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8000"
+```
+
+（LAN HTTPS 自体を止めたい場合は `./localpilot tls off`、8443 の FW ルール削除は `Remove-NetFirewallRule -DisplayName "LocalPilot HTTPS (TCP 8443)"` と `Remove-NetFirewallHyperVRule -Name "LocalPilot-WSL-8443"`）
+
+> **補足（`chrome://flags/#unsafely-treat-insecure-origin-as-secure` について）**: HTTP のままこのフラグを有効にしても、解放されるのは音声入力やクリップボード等の Web API のみです。Android Chrome でアドレスバーなしのスタンドアロン PWA（WebAPK）として起動するには、上記の `./localpilot tls init` や `tailscale serve` による本物の `https://` 接続が必要です。
+
+#### 5. 宅内 PWA と Tailscale PWA の自動識別・名前変更
 
 `/manifest.webmanifest` は接続元に応じてアプリ名とアイコンを自動で切り替えるため、2 つの PWA を同時にインストールしてもひと目で見分けられます。
 
@@ -302,8 +343,8 @@ npm run dev
    - **Approve** で適用前に Git 自動チェックポイントを作成してから実行されます。
 6. `[Diff]` タブで現在の `git diff`（新規未追跡ファイル含む）と **最新チェックポイントへロールバック** ボタンの動作を確認します。
 7. `[Terminal]` タブで `run_command` の実行履歴・フル出力を確認します。`background: true` で開発サーバーを起動した場合は、`[Chat]` と `[Terminal]` に表示されるライブプレビューボタンからアクセス・停止できます。
-8. Android Chrome での PWA インストールは、`./localpilot tailscale on` で発行した **`https://`** URL を開いた上で、メニューから「ホーム画面に追加 / アプリをインストール」（またはヘッダーのインストールアイコン）を実行してください。
-   - **補足**: ブラウザ仕様上、`http://<IP>:8000` や `http://<host>.ts.net:8000` のような平文 HTTP 環境では、Android Chrome に **「このアプリはインストールできません」** と表示され、Service Worker・Web Push・マイク音声入力も制限されます（自宅 LAN のみ PWA 化したい場合は上記「運用例：宅内 HTTP での PWA インストール」の Chrome フラグを参照）。
+8. Android Chrome でのスタンドアロン PWA インストールは、`./localpilot tailscale on`（外出先・Tailnet）または `./localpilot tls init <PC固定IP>`（自宅 LAN）で用意した **`https://`** URL を開いた上で、メニューから「アプリをインストール」（またはヘッダーのインストールアイコン）を実行してください。
+   - **補足**: ブラウザ仕様上、平文 HTTP 環境では Android Chrome に **「このアプリはインストールできません」** と表示され、スタンドアロン起動・Web Push・マイク音声入力が制限されます（`chrome://flags/#unsafely-treat-insecure-origin-as-secure` を使ってもアドレスバーは消えません）。
 9. 実行中や承認待ちの状態でスマホのブラウザをリロードしても、状態・メッセージ・承認カードが復元されることを確認できます。
 10. ヘッダー右の設定ボタン（`SettingsModal`）から、以下を確認できます。
     - **モデル動的切り替え**: Strata の `/models` から取得したモデル一覧を選び、Execute 用 / Plan 用モデルを切り替えます。
@@ -335,6 +376,7 @@ npm run build
 
 - LocalPilot にはユーザー認証機能が含まれていません。**インターネットへ直接公開せず**、必ず自宅 LAN または Tailscale 等の閉域ネットワーク内でのみ利用してください（**Tailscale Funnel は無効のまま**にし、HTTPS 化が必要な場合は自分の Tailnet 内に限定される `tailscale serve` のみを使用してください）。
 - Windows ファイアウォールおよび Hyper-V ファイアウォールは **`Private` プロファイル限定** で登録し、ルーターのポート開放（ポートフォワーディング）を行わない限りインターネットや公衆 Wi-Fi（`Public`）からはアクセスできません。
-- ただし同じ自宅 LAN に接続された他の端末からは `http://<PC固定IP>:8000` へ到達できるため、来客・信頼できない端末はゲスト Wi-Fi 等に分離するか、ファイアウォールルールに `-RemoteAddress` / `-RemoteAddresses` を追加して操作用スマホの固定 IP のみ許可することを推奨します。
-- Android Chrome の `chrome://flags/#unsafely-treat-insecure-origin-as-secure` は**明示的に登録したオリジン（例: `http://<PC固定IP>:8000`）のみ**を対象とし、他サイトのセキュリティには影響しません。
+- LAN 側で `8443`（HTTPS）運用に切り替えた後は、`HOST=127.0.0.1`（`--http-local-only`）と TCP `8000` FW ルール削除を行うことで、平文 HTTP の露出を防ぎつつ `tailscale serve` だけローカル転送で維持できます。
+- ただし同じ自宅 LAN に接続された他の端末からは許可ポートへ到達できるため、来客・信頼できない端末はゲスト Wi-Fi 等に分離するか、ファイアウォールルールに `-RemoteAddress` / `-RemoteAddresses` を追加して操作用スマホの固定 IP のみ許可することを推奨します。
+- 内蔵ローカル CA の秘密鍵（`backend/data/certs/localpilot-ca.key`）はサーバー外部へ持ち出さず、スマホへ配布するのは公開証明書（`localpilot-ca.crt` / `/api/tls/ca.crt`）のみとしてください。
 - `edit_file` / `run_command` の承認カードは実行前に内容を必ず確認し、警告バナーが表示されたコマンドは慎重に判断してください。

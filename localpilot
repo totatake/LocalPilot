@@ -129,14 +129,88 @@ PY
 }
 
 load_runtime_paths() {
-  HOST="$(env_get HOST "0.0.0.0")"
-  PORT="$(env_get PORT "8000")"
-  DATA_DIR_RAW="$(env_get DATA_DIR "./backend/data")"
-  DATA_DIR_ABS="$(resolve_path_rel "$DATA_DIR_RAW")"
+  local -a vals=()
+  if [ -f "$ENV_FILE" ]; then
+    while IFS= read -r -d '' item; do
+      vals+=("$item")
+    done < <(python3 - "$ENV_FILE" "$REPO_ROOT" <<'PY'
+import os, sys
+
+env_path, repo_root = sys.argv[1], sys.argv[2]
+parsed: dict[str, str] = {}
+with open(env_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\r\n").strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        parsed[k] = v
+
+def get(key: str, default: str = "") -> str:
+    return parsed.get(key.lower(), default)
+
+data_dir_raw = get("DATA_DIR", "./backend/data")
+expanded = os.path.expanduser(data_dir_raw)
+if not os.path.isabs(expanded):
+    expanded = os.path.join(repo_root, expanded)
+data_dir_abs = os.path.realpath(expanded)
+
+fields = [
+    get("HOST", "0.0.0.0"),
+    get("PORT", "8000"),
+    get("HTTPS_ENABLED", "false"),
+    get("HTTPS_HOST", "0.0.0.0"),
+    get("HTTPS_PORT", "8443"),
+    get("TLS_LAN_HOST", ""),
+    get("TLS_CA_CERT_FILE", ""),
+    get("TLS_CERT_FILE", ""),
+    get("TLS_KEY_FILE", ""),
+    data_dir_raw,
+    data_dir_abs,
+    get("TAILSCALE_SERVE_PORT", "443"),
+    get("TAILSCALE_SERVE", "false"),
+]
+for item in fields:
+    sys.stdout.write(item + "\0")
+PY
+    )
+  fi
+
+  if [ "${#vals[@]}" -eq 13 ]; then
+    HOST="${vals[0]}"
+    PORT="${vals[1]}"
+    HTTPS_ENABLED="${vals[2]}"
+    HTTPS_HOST="${vals[3]}"
+    HTTPS_PORT="${vals[4]}"
+    TLS_LAN_HOST="${vals[5]}"
+    TLS_CA_CERT_FILE="${vals[6]}"
+    TLS_CERT_FILE="${vals[7]}"
+    TLS_KEY_FILE="${vals[8]}"
+    DATA_DIR_RAW="${vals[9]}"
+    DATA_DIR_ABS="${vals[10]}"
+    TS_HTTPS_PORT="${vals[11]}"
+    TS_SERVE_ENABLED="${vals[12]}"
+  else
+    HOST="0.0.0.0"
+    PORT="8000"
+    HTTPS_ENABLED="false"
+    HTTPS_HOST="0.0.0.0"
+    HTTPS_PORT="8443"
+    TLS_LAN_HOST=""
+    TLS_CA_CERT_FILE=""
+    TLS_CERT_FILE=""
+    TLS_KEY_FILE=""
+    DATA_DIR_RAW="./backend/data"
+    DATA_DIR_ABS="$REPO_ROOT/backend/data"
+    TS_HTTPS_PORT="443"
+    TS_SERVE_ENABLED="false"
+  fi
   PID_FILE="$DATA_DIR_ABS/localpilot.pid"
   LOG_FILE="$DATA_DIR_ABS/localpilot.log"
-  TS_HTTPS_PORT="$(env_get TAILSCALE_SERVE_PORT "443")"
-  TS_SERVE_ENABLED="$(env_get TAILSCALE_SERVE "false")"
 }
 
 load_runtime_paths
@@ -608,19 +682,27 @@ cmd_start() {
   fi
 
   mkdir -p "$DATA_DIR_ABS"
-  local uvicorn_bin="$VENV_DIR/bin/uvicorn"
+  load_runtime_paths
+  local py_bin="$VENV_DIR/bin/python"
 
   if [ "$fg" = "1" ]; then
     export_env_file
+    export PYTHONPATH="$BACKEND_DIR${PYTHONPATH:+:$PYTHONPATH}"
     echo "[localpilot] Starting in foreground on http://${HOST}:${PORT} ..."
-    exec "$uvicorn_bin" app.main:app --app-dir "$BACKEND_DIR" --host "$HOST" --port "$PORT"
+    if is_true "$HTTPS_ENABLED"; then
+      echo "[localpilot] LAN HTTPS enabled on https://${HTTPS_HOST}:${HTTPS_PORT}/"
+    fi
+    exec "$py_bin" -m app.server
   fi
 
   if is_running; then
     local existing_pid
     existing_pid="$(read_pid)"
     echo "[localpilot] Already running (PID: $existing_pid, port: $PORT)."
-    echo "  Local URL: http://127.0.0.1:${PORT}/"
+    echo "  Local URL : http://127.0.0.1:${PORT}/"
+    if is_true "$HTTPS_ENABLED"; then
+      echo "  LAN HTTPS : https://${TLS_LAN_HOST:-<LAN_IP>}:${HTTPS_PORT}/"
+    fi
     return 0
   fi
 
@@ -628,9 +710,13 @@ cmd_start() {
   rm -f "$PID_FILE"
 
   echo "[localpilot] Starting server in background on ${HOST}:${PORT}..."
+  if is_true "$HTTPS_ENABLED"; then
+    echo "[localpilot] Enabling LAN HTTPS listener on ${HTTPS_HOST}:${HTTPS_PORT}..."
+  fi
   (
     export_env_file
-    nohup "$uvicorn_bin" app.main:app --app-dir "$BACKEND_DIR" --host "$HOST" --port "$PORT" \
+    export PYTHONPATH="$BACKEND_DIR${PYTHONPATH:+:$PYTHONPATH}"
+    nohup "$py_bin" -m app.server \
       </dev/null >>"$LOG_FILE" 2>&1 &
     echo "$!" > "$PID_FILE"
   )
@@ -638,9 +724,13 @@ cmd_start() {
   local new_pid
   new_pid="$(read_pid)"
 
-  # Poll /api/health up to 12 seconds
+  # Poll /api/health (and optional HTTPS port) up to 12 seconds
   local ready=0
   local i=0
+  local check_https="0"
+  if is_true "$HTTPS_ENABLED"; then
+    check_https="1"
+  fi
   while [ "$i" -lt 48 ]; do
     if ! kill -0 "$new_pid" 2>/dev/null; then
       echo "[localpilot] ERROR: Server exited unexpectedly. Recent logs:" >&2
@@ -648,10 +738,18 @@ cmd_start() {
       rm -f "$PID_FILE"
       exit 1
     fi
-    if python3 - "$PORT" <<'PY' >/dev/null 2>&1
-import sys, urllib.request
-with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/api/health", timeout=1.0) as r:
-    sys.exit(0 if r.status == 200 else 1)
+    if python3 - "$PORT" "$check_https" "$HTTPS_PORT" <<'PY' >/dev/null 2>&1
+import socket, sys, urllib.request
+port = sys.argv[1]
+check_https = sys.argv[2] == "1"
+https_port = int(sys.argv[3])
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1.0) as r:
+    if r.status != 200:
+        sys.exit(1)
+if check_https:
+    with socket.create_connection(("127.0.0.1", https_port), timeout=1.0):
+        pass
+sys.exit(0)
 PY
     then
       ready=1
@@ -664,9 +762,18 @@ PY
   if [ "$ready" = "1" ]; then
     echo "[localpilot] Running (PID: $new_pid)"
   else
-    echo "[localpilot] WARNING: Process started (PID: $new_pid) but /api/health did not respond within 12s." >&2
+    echo "[localpilot] WARNING: Process started (PID: $new_pid) but health/listener check did not respond within 12s." >&2
   fi
   echo "  Local URL : http://127.0.0.1:${PORT}/"
+  if is_true "$HTTPS_ENABLED"; then
+    local lan_disp="${TLS_LAN_HOST:-<LAN_IP>}"
+    echo "  LAN HTTPS : https://${lan_disp}:${HTTPS_PORT}/"
+    if [ "$HOST" = "127.0.0.1" ]; then
+      echo "  CA Cert   : https://${lan_disp}:${HTTPS_PORT}/api/tls/ca.crt (or http://127.0.0.1:${PORT}/api/tls/ca.crt)"
+    else
+      echo "  CA Cert   : http://${lan_disp}:${PORT}/api/tls/ca.crt"
+    fi
+  fi
   local ts_host
   ts_host="$(env_get TAILSCALE_HOST "")"
   if [ -n "$ts_host" ] && { [ "$force_ts" = "1" ] || is_true "$TS_SERVE_ENABLED"; }; then
@@ -763,19 +870,279 @@ cmd_tailscale() {
   esac
 }
 
+detect_lan_ip() {
+  python3 - <<'PY'
+import ipaddress, socket, subprocess
+
+ts_net = ipaddress.ip_network("100.64.0.0/10")
+
+def is_lan_ipv4(val: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(val)
+    except ValueError:
+        return False
+    return (
+        isinstance(ip, ipaddress.IPv4Address)
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and ip not in ts_net
+        and ip.is_private
+    )
+
+# 1) Default route interface IP (no packet actually sent)
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.connect(("192.0.2.1", 80))
+    cand = s.getsockname()[0]
+    s.close()
+    if is_lan_ipv4(cand):
+        print(cand, end="")
+        raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+
+# 2) Fallback: hostname -I
+try:
+    out = subprocess.check_output(["hostname", "-I"], text=True, stderr=subprocess.DEVNULL)
+    for token in out.split():
+        if is_lan_ipv4(token):
+            print(token, end="")
+            raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+PY
+}
+
+cmd_tls() {
+  local action="${1:-status}"
+  if [ "$#" -gt 0 ]; then
+    shift
+  fi
+
+  ensure_env_file
+  ensure_backend_deps 0
+  load_runtime_paths
+  local py_bin="$VENV_DIR/bin/python"
+
+  case "$action" in
+    init)
+      local https_port="$HTTPS_PORT"
+      local http_local_only=0
+      local force_ca=0
+      local -a hosts=()
+
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --port)
+            if [ "$#" -lt 2 ]; then
+              echo "[localpilot] ERROR: --port requires a value." >&2
+              exit 1
+            fi
+            https_port="$2"
+            shift 2
+            ;;
+          --port=*)
+            https_port="${1#--port=}"
+            shift
+            ;;
+          --http-local-only)
+            http_local_only=1
+            shift
+            ;;
+          --force-ca)
+            force_ca=1
+            shift
+            ;;
+          -h|--help)
+            echo "Usage: ./localpilot tls init [HOST_OR_IP ...] [--port 8443] [--http-local-only] [--force-ca]"
+            return 0
+            ;;
+          -*)
+            echo "[localpilot] Unknown tls init option: $1" >&2
+            exit 1
+            ;;
+          *)
+            hosts+=("$1")
+            shift
+            ;;
+        esac
+      done
+
+      if ! [[ "$https_port" =~ ^[0-9]+$ ]] || [ "$https_port" -le 0 ] || [ "$https_port" -gt 65535 ]; then
+        echo "[localpilot] ERROR: Invalid HTTPS port: $https_port" >&2
+        exit 1
+      fi
+      if [ "$https_port" = "$PORT" ]; then
+        echo "[localpilot] ERROR: HTTPS port ($https_port) must differ from HTTP PORT ($PORT)." >&2
+        exit 1
+      fi
+
+      if [ "${#hosts[@]}" -eq 0 ]; then
+        local detected=""
+        detected="$(detect_lan_ip || true)"
+        if [ -z "$detected" ]; then
+          echo "[localpilot] ERROR: Could not auto-detect LAN IP. Pass it explicitly:" >&2
+          echo "  ./localpilot tls init <PC_LAN_IP>" >&2
+          exit 1
+        fi
+        echo "[localpilot] Auto-detected LAN IP: $detected"
+        hosts+=("$detected")
+      fi
+
+      local -a tls_args=("init" "--data-dir" "$DATA_DIR_ABS" "--json")
+      if [ "$force_ca" = "1" ]; then
+        tls_args+=("--force-ca")
+      fi
+      tls_args+=("${hosts[@]}")
+
+      local json_out=""
+      json_out="$(PYTHONPATH="$BACKEND_DIR${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" -m app.tls_manager "${tls_args[@]}")"
+
+      local -a parsed_vals=()
+      while IFS= read -r -d '' item; do
+        parsed_vals+=("$item")
+      done < <(python3 - "$ENV_FILE" "$json_out" "$https_port" "$http_local_only" <<'PY'
+import json, os, re, sys
+
+env_path, raw_json, https_port, http_local_only = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+info = json.loads(raw_json)
+
+updates = {
+    "HTTPS_ENABLED": "true",
+    "HTTPS_HOST": "0.0.0.0",
+    "HTTPS_PORT": https_port,
+    "TLS_CERT_FILE": info["server_cert"],
+    "TLS_KEY_FILE": info["server_key"],
+    "TLS_CA_CERT_FILE": info["ca_cert"],
+    "TLS_LAN_HOST": info["primary_host"],
+}
+if http_local_only:
+    updates["HOST"] = "127.0.0.1"
+
+os.makedirs(os.path.dirname(env_path) or ".", exist_ok=True)
+lines = open(env_path, "r", encoding="utf-8").read().splitlines() if os.path.isfile(env_path) else []
+
+for key, value in updates.items():
+    active_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    comment_re = re.compile(rf"^\s*#\s*{re.escape(key)}\s*=")
+    new_line = f"{key}={value}"
+    replaced = False
+    out = []
+    for line in lines:
+        if active_re.match(line):
+            if not replaced:
+                out.append(new_line)
+                replaced = True
+            continue
+        if not replaced and comment_re.match(line):
+            out.append(new_line)
+            replaced = True
+            continue
+        out.append(line)
+    if not replaced:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(new_line)
+    lines = out
+
+with open(env_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+
+for val in [
+    info["ca_cert"],
+    info["server_cert"],
+    info["server_key"],
+    info["primary_host"],
+    info["ca_sha256"],
+    "reused" if info["ca_reused"] else "created",
+]:
+    sys.stdout.write(val + "\0")
+PY
+      )
+
+      local ca_cert="${parsed_vals[0]}"
+      local server_cert="${parsed_vals[1]}"
+      local server_key="${parsed_vals[2]}"
+      local primary_host="${parsed_vals[3]}"
+      local ca_sha256="${parsed_vals[4]}"
+      local ca_reused="${parsed_vals[5]}"
+      HTTPS_ENABLED="true"
+      HTTPS_HOST="0.0.0.0"
+      HTTPS_PORT="$https_port"
+      TLS_CERT_FILE="$server_cert"
+      TLS_KEY_FILE="$server_key"
+      TLS_CA_CERT_FILE="$ca_cert"
+      TLS_LAN_HOST="$primary_host"
+      if [ "$http_local_only" = "1" ]; then
+        HOST="127.0.0.1"
+      fi
+
+      echo "[localpilot] LAN HTTPS certificates ready (CA: $ca_reused)."
+      echo "  CA Cert    : $ca_cert"
+      echo "  CA SHA-256 : $ca_sha256"
+      echo "  Server Cert: $server_cert"
+      echo "  LAN HTTPS  : https://${primary_host}:${https_port}/"
+      if [ "$HOST" = "127.0.0.1" ]; then
+        echo "  HTTP Bind  : 127.0.0.1:${PORT} (local/Tailscale Serve only)"
+        echo "  CA Download: https://${primary_host}:${https_port}/api/tls/ca.crt"
+      else
+        echo "  CA Download: http://${primary_host}:${PORT}/api/tls/ca.crt"
+      fi
+      echo ""
+      echo "  Windows 11 (Admin PowerShell) firewall rules for TCP ${https_port}:"
+      echo "    New-NetFirewallRule -DisplayName \"LocalPilot HTTPS (TCP ${https_port})\" -Direction Inbound -Protocol TCP -LocalPort ${https_port} -Action Allow -Profile Private"
+      echo "    New-NetFirewallHyperVRule -Name \"LocalPilot-WSL-${https_port}\" -DisplayName \"LocalPilot WSL2 HTTPS (TCP ${https_port})\" -Direction Inbound -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts ${https_port} -Action Allow -Profiles Private"
+
+      if is_running; then
+        echo ""
+        cmd_restart
+      fi
+      ;;
+    status)
+      local ca_path="${TLS_CA_CERT_FILE:-$DATA_DIR_ABS/certs/localpilot-ca.crt}"
+      local srv_path="${TLS_CERT_FILE:-$DATA_DIR_ABS/certs/localpilot-server.crt}"
+      echo "[localpilot] LAN HTTPS: $(is_true "$HTTPS_ENABLED" && echo "ENABLED (${HTTPS_HOST}:${HTTPS_PORT})" || echo "DISABLED")"
+      if [ -n "$TLS_LAN_HOST" ]; then
+        echo "  LAN URL    : https://${TLS_LAN_HOST}:${HTTPS_PORT}/"
+      fi
+      PYTHONPATH="$BACKEND_DIR${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" -m app.tls_manager status \
+        --ca-cert "$ca_path" --server-cert "$srv_path"
+      ;;
+    off)
+      env_set HTTPS_ENABLED "false"
+      load_runtime_paths
+      echo "[localpilot] LAN HTTPS disabled (HTTPS_ENABLED=false)."
+      if is_running; then
+        cmd_restart
+      fi
+      ;;
+    *)
+      echo "[localpilot] Usage: localpilot tls [init [HOST_OR_IP ...] [--port 8443] [--http-local-only] [--force-ca] | status | off]" >&2
+      exit 1
+      ;;
+  esac
+}
+
 cmd_status() {
   load_runtime_paths
   if is_running; then
     local pid
     pid="$(read_pid)"
     echo "[localpilot] Status: RUNNING (PID: $pid, port: $PORT)"
+    if is_true "$HTTPS_ENABLED"; then
+      echo "  LAN HTTPS : https://${TLS_LAN_HOST:-<LAN_IP>}:${HTTPS_PORT}/ (bind: ${HTTPS_HOST}:${HTTPS_PORT})"
+    fi
     python3 - "$PORT" <<'PY' || true
 import json, sys, urllib.request
 port = sys.argv[1]
 try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2.0) as r:
         h = json.loads(r.read().decode("utf-8", errors="replace"))
-        print(f"  Health : ok={h.get('ok')} projects={h.get('project_count')} base={h.get('project_base_dir')} push={h.get('push_enabled')}")
+        print(f"  Health : ok={h.get('ok')} projects={h.get('project_count')} base={h.get('project_base_dir')} push={h.get('push_enabled')} https={h.get('https_enabled')}")
         print(f"  LLM    : {h.get('llm_base_url')} ({h.get('llm_model')})")
 except Exception as e:
     print(f"  Health : unreachable ({e})")
@@ -789,6 +1156,9 @@ except Exception:
 PY
   else
     echo "[localpilot] Status: STOPPED (configured port: $PORT)"
+    if is_true "$HTTPS_ENABLED"; then
+      echo "  LAN HTTPS : configured on ${HTTPS_HOST}:${HTTPS_PORT}"
+    fi
   fi
 
   if find_tailscale >/dev/null 2>&1; then
@@ -911,7 +1281,8 @@ Commands:
   update [--no-restart]        git pull --ff-only, update deps, rebuild frontend if changed, and restart if running
   build [--force]              Build frontend/dist only when sources changed (or always with --force)
   tailscale [on|off|status]    Manage Tailscale Serve (tailnet-only HTTPS; never uses Funnel)
-  status                       Show server PID/health/models and Tailscale Serve status
+  tls [init|status|off]        Manage built-in local CA & LAN HTTPS listener (default port 8443)
+  status                       Show server PID/health/models, LAN HTTPS, and Tailscale Serve status
   logs [-f]                    Show server logs (follow with -f)
   test                         Run backend pytest suite and frontend build
   link | unlink                Create/remove ~/.local/bin/localpilot symlink
@@ -935,6 +1306,7 @@ case "$cmd" in
   update) cmd_update "$@" ;;
   build) cmd_build "$@" ;;
   tailscale) cmd_tailscale "$@" ;;
+  tls) cmd_tls "$@" ;;
   status) cmd_status "$@" ;;
   logs) cmd_logs "$@" ;;
   test) cmd_test "$@" ;;
