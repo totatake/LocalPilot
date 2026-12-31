@@ -637,10 +637,11 @@ class SessionManager:
             raise
         except Exception as exc:
             logger.exception("Error resuming session %s", session_id)
+            err_msg = str(exc).strip() or type(exc).__name__
             await self._transition(
-                session_id, SessionState.ERROR, error_message=str(exc), strict=False
+                session_id, SessionState.ERROR, error_message=err_msg, strict=False
             )
-            await self.event_bus.publish(session_id, "error", {"message": str(exc)})
+            await self.event_bus.publish(session_id, "error", {"message": err_msg})
 
     async def _process_tool_calls(
         self,
@@ -880,7 +881,8 @@ class SessionManager:
             raise
         except Exception as exc:
             logger.exception("Agent loop error for session %s", session_id)
+            err_msg = str(exc).strip() or type(exc).__name__
             await self._transition(
-                session_id, SessionState.ERROR, error_message=str(exc), strict=False
+                session_id, SessionState.ERROR, error_message=err_msg, strict=False
             )
-            await self.event_bus.publish(session_id, "error", {"message": str(exc)})
+            await self.event_bus.publish(session_id, "error", {"message": err_msg})

@@ -162,7 +162,8 @@ async def transcribe_audio(
             resp.raise_for_status()
             payload = resp.json()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"STT transcription failed: {exc}") from exc
+        detail = str(exc).strip() or type(exc).__name__
+        raise HTTPException(status_code=502, detail=f"STT transcription failed: {detail}") from exc
 
     return {"text": str(payload.get("text", "")).strip()}
 

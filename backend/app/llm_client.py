@@ -164,8 +164,11 @@ class OpenAICompatibleLLMClient:
                             "owned_by": str(item.get("owned_by", "") or ""),
                             "source": "strata",
                         }
+                else:
+                    error = "Unexpected /models response format."
         except Exception as exc:
-            error = str(exc)
+            detail = str(exc).strip()
+            error = detail or f"{type(exc).__name__}: failed to reach {self._models_endpoint()}"
 
         for configured in [
             self.settings.llm_model,

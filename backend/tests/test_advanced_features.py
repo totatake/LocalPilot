@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -136,8 +137,14 @@ def test_find_safe_compression_cutoff_never_splits_tool_groups() -> None:
 
 
 async def test_models_listing_strata_and_fallback(make_settings, monkeypatch) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+
+    base_url = f"http://127.0.0.1:{unused_port}/v1"
+    expected_models_url = f"{base_url}/models"
     settings = make_settings(
-        llm_base_url="http://127.0.0.1:9999/v1",
+        llm_base_url=base_url,
         llm_model="qwen-fast-7b",
         llm_plan_model="qwen-think-32b",
         llm_available_models="qwen-coder-14b, qwen-fast-7b",
@@ -169,7 +176,7 @@ async def test_models_listing_strata_and_fallback(make_settings, monkeypatch) ->
             return None
 
         async def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResp:
-            assert url == "http://127.0.0.1:9999/v1/models"
+            assert url == expected_models_url
             return _FakeResp()
 
     monkeypatch.setattr(httpx, "AsyncClient", _MockHTTPClient)
@@ -185,7 +192,36 @@ async def test_models_listing_strata_and_fallback(make_settings, monkeypatch) ->
     assert by_id["qwen-think-32b"] == "config"
     assert by_id["qwen-coder-14b"] == "config"
 
-    # 2. Real unreachable port via GET /api/models returns graceful fallback
+    # 2a. Empty-message httpx exception (e.g. ConnectTimeout("")) still produces a clear error
+    class _TimeoutHTTPClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _TimeoutHTTPClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResp:
+            raise httpx.ConnectTimeout("")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _TimeoutHTTPClient)
+    app_timeout = create_app(settings=settings, llm_client=OpenAICompatibleLLMClient(settings))
+    async with LifespanManager(app_timeout):
+        async with AsyncClient(transport=ASGITransport(app=app_timeout), base_url="http://test") as client:
+            r_to = await client.get("/api/models")
+            assert r_to.status_code == 200
+            body_to = r_to.json()
+            assert body_to["strata_reachable"] is False
+            assert body_to["error"]
+            assert "ConnectTimeout" in body_to["error"]
+            to_ids = [m["id"] for m in body_to["models"]]
+            assert "qwen-fast-7b" in to_ids
+            assert "qwen-think-32b" in to_ids
+            assert "qwen-coder-14b" in to_ids
+
+    # 2b. Real unreachable port via GET /api/models returns graceful fallback
     monkeypatch.setattr(httpx, "AsyncClient", real_async_client)
     app = create_app(settings=settings, llm_client=OpenAICompatibleLLMClient(settings))
     async with LifespanManager(app):
